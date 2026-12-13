@@ -8,14 +8,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use age::x25519::Identity;
+use ed25519_dalek::SigningKey;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use secretspec::SecretBytes;
 use secretspec::sqlite_history::{capture_history, write_live_value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::Cursor;
 use super::enrollment::VerifiedEnrollment;
-use super::payload::{BatchError, BatchKind, OpenedBatch};
+use super::payload::{Batch, BatchError, BatchKind, Change, OpenedBatch};
 
 const STATE_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS replica_position (
@@ -25,6 +27,17 @@ CREATE TABLE IF NOT EXISTS replica_position (
     sequence BLOB NOT NULL CHECK (length(sequence) = 8),
     commitment BLOB NOT NULL CHECK (length(commitment) = 32),
     audit_id BLOB NOT NULL CHECK (length(audit_id) = 16),
+    pending INTEGER NOT NULL CHECK (pending IN (0, 1))
+) STRICT;";
+
+const OUTBOX_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS replica_outbox (
+    sequence BLOB PRIMARY KEY CHECK (length(sequence) = 8),
+    enrollment BLOB NOT NULL CHECK (length(enrollment) = 32),
+    layout BLOB NOT NULL CHECK (length(layout) = 32),
+    commitment BLOB NOT NULL CHECK (length(commitment) = 32),
+    audit_id BLOB UNIQUE NOT NULL CHECK (length(audit_id) = 16),
+    sealed BLOB NOT NULL,
     pending INTEGER NOT NULL CHECK (pending IN (0, 1))
 ) STRICT;";
 
@@ -40,6 +53,8 @@ pub enum StorageError {
     Bootstrap,
     #[error("replication is waiting for audit reconciliation")]
     PendingAudit,
+    #[error("checkpoint capture requires the enrolled writer")]
+    Writer,
     #[error("replication storage operation failed")]
     Store,
 }
@@ -115,6 +130,9 @@ impl<'a> LocalReplica<'a> {
             .map(PathBuf::from)
             .ok_or(StorageError::Connection)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if has_table(&tx, "replica_outbox")? {
+            return Err(StorageError::Layout);
+        }
         tx.execute_batch(STATE_TABLE)?;
         let previous = self.position(&tx)?;
         if previous.as_ref().is_some_and(|position| position.pending) {
@@ -175,12 +193,7 @@ impl<'a> LocalReplica<'a> {
 
     /// Recover the local attempt identifier after an ambiguous reply.
     pub fn pending_audit(&self, db: &Connection) -> Result<Option<Uuid>, StorageError> {
-        let exists: bool = db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'replica_position' AND type = 'table')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !exists {
+        if !has_table(db, "replica_position")? {
             return Ok(None);
         }
         Ok(self
@@ -207,22 +220,144 @@ impl<'a> LocalReplica<'a> {
         Ok(())
     }
 
+    /// Seal a consistent snapshot of the exact enrolled slots. Keep the bytes
+    /// in a durable outbox until the broker verifies its terminal audit event.
+    /// As with apply, the caller must have recorded an audit attempt first.
+    pub fn capture_checkpoint(
+        &self,
+        db: &mut Connection,
+        signer: &SigningKey,
+        audit: Uuid,
+    ) -> Result<u64, StorageError> {
+        if !self.enrollment.is_writer(signer) {
+            return Err(StorageError::Writer);
+        }
+        require_connection(db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if has_table(&tx, "replica_position")? {
+            return Err(StorageError::Layout);
+        }
+        tx.execute_batch(OUTBOX_TABLE)?;
+        let previous = self.latest_outbound(&tx)?;
+        if previous.as_ref().is_some_and(|position| position.pending) {
+            return Err(StorageError::PendingAudit);
+        }
+        let cursor = previous.map_or(Cursor::default(), |position| position.cursor);
+        let mut changes = Vec::with_capacity(self.items.len());
+        for (&slot, item) in &self.items {
+            let value = tx
+                .query_row("SELECT value FROM secrets WHERE item = ?1", [item], |row| {
+                    Ok(SecretBytes::from_slice(row.get_ref(0)?.as_bytes()?))
+                })
+                .optional()?;
+            changes.push(Change { slot, value });
+        }
+        let batch = Batch {
+            kind: BatchKind::Checkpoint,
+            changes,
+        };
+        let sealed = self.enrollment.seal_batch(cursor, &batch, signer)?;
+        tx.execute(
+            "INSERT INTO replica_outbox
+                (sequence, enrollment, layout, commitment, audit_id, sealed, pending)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+            params![
+                sealed.next.sequence.to_be_bytes().as_slice(),
+                self.enrollment.digest().as_slice(),
+                self.layout_digest.as_slice(),
+                sealed.next.commitment.as_slice(),
+                audit.as_bytes().as_slice(),
+                sealed.bytes,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(sealed.next.sequence)
+    }
+
+    pub fn pending_capture_audit(&self, db: &Connection) -> Result<Option<Uuid>, StorageError> {
+        if !has_table(db, "replica_outbox")? {
+            return Ok(None);
+        }
+        Ok(self
+            .latest_outbound(db)?
+            .filter(|position| position.pending)
+            .map(|position| position.audit))
+    }
+
+    /// Release one checkpoint for transport after the broker verifies its
+    /// matching terminal audit event.
+    pub fn confirm_capture(&self, db: &Connection, audit: Uuid) -> Result<(), StorageError> {
+        require_connection(db)?;
+        if db.execute(
+            "UPDATE replica_outbox SET pending = 0
+             WHERE enrollment = ?1 AND layout = ?2 AND audit_id = ?3",
+            params![
+                self.enrollment.digest().as_slice(),
+                self.layout_digest.as_slice(),
+                audit.as_bytes().as_slice(),
+            ],
+        )? != 1
+        {
+            return Err(StorageError::PendingAudit);
+        }
+        Ok(())
+    }
+
+    /// Read only previously confirmed ciphertext. The returned bytes are
+    /// stable across retries and can be handed to an unprivileged transport.
+    pub fn outbound(
+        &self,
+        db: &Connection,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if !has_table(db, "replica_outbox")? {
+            return Ok(None);
+        }
+        Ok(db
+            .query_row(
+                "SELECT sealed FROM replica_outbox
+             WHERE sequence = ?1 AND enrollment = ?2 AND layout = ?3 AND pending = 0",
+                params![
+                    sequence.to_be_bytes().as_slice(),
+                    self.enrollment.digest().as_slice(),
+                    self.layout_digest.as_slice(),
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     fn position(&self, db: &Connection) -> Result<Option<Position>, StorageError> {
-        db.query_row(
+        self.read_position(
+            db,
             "SELECT enrollment, layout, sequence, commitment, audit_id, pending
              FROM replica_position WHERE singleton = 1",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, Vec<u8>>(4)?,
-                    row.get::<_, bool>(5)?,
-                ))
-            },
         )
+    }
+
+    fn latest_outbound(&self, db: &Connection) -> Result<Option<Position>, StorageError> {
+        self.read_position(
+            db,
+            "SELECT enrollment, layout, sequence, commitment, audit_id, pending
+             FROM replica_outbox ORDER BY sequence DESC LIMIT 1",
+        )
+    }
+
+    fn read_position(
+        &self,
+        db: &Connection,
+        query: &str,
+    ) -> Result<Option<Position>, StorageError> {
+        db.query_row(query, [], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, bool>(5)?,
+            ))
+        })
         .optional()?
         .map(
             |(enrollment, layout, sequence, commitment, audit_id, pending)| {
@@ -243,6 +378,14 @@ impl<'a> LocalReplica<'a> {
         )
         .transpose()
     }
+}
+
+fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1 AND type = 'table')",
+        [name],
+        |row| row.get(0),
+    )
 }
 
 fn require_connection(db: &Connection) -> Result<(), StorageError> {
@@ -266,18 +409,17 @@ fn require_connection(db: &Connection) -> Result<(), StorageError> {
 mod tests {
     use super::super::enrollment::Enrollment;
     use super::super::payload::{Batch, Change};
+    use super::super::relay::{DirectoryRelay, Published};
     use super::*;
     use ed25519_dalek::SigningKey;
-    use secretspec::{SecretBytes, Secrets, Spec};
+    use secretspec::{Secrets, Spec};
     use std::num::NonZeroU64;
 
-    #[test]
-    fn batch_history_cursor_and_audit_receipt_commit_or_roll_back_together() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fixture.db");
+    fn fixture_database(path: &std::path::Path) -> (Secrets, Connection) {
         let manifest = Spec::from_toml(
             "[project]\nname = \"fixture\"\nrevision = \"1.0\"\n\
              [profiles.default]\n\
+             ALPHA = { description = \"enrolled fixture\", required = false }\n\
              UNRELATED = { description = \"fixture placeholder\", required = false }\n",
         )
         .unwrap();
@@ -292,13 +434,13 @@ mod tests {
                 SecretBytes::from_slice(b"synthetic placeholder"),
             )
             .unwrap();
-        let mut db = Connection::open(&path).unwrap();
+        let db = Connection::open(path).unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
             .unwrap();
-        let original_history: i64 = db
-            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
-            .unwrap();
+        (secrets, db)
+    }
 
+    fn fixture_enrollment() -> (VerifiedEnrollment, Uuid, SigningKey, Identity) {
         let root = SigningKey::from_bytes(&[1; 32]);
         let writer = SigningKey::from_bytes(&[2; 32]);
         let identity = Identity::generate();
@@ -321,6 +463,19 @@ mod tests {
             Sha256::digest(&document).into(),
         )
         .unwrap();
+        (enrollment, slot, writer, identity)
+    }
+
+    #[test]
+    fn batch_history_cursor_and_audit_receipt_commit_or_roll_back_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.db");
+        let (_, mut db) = fixture_database(&path);
+        let original_history: i64 = db
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+
+        let (enrollment, slot, writer, identity) = fixture_enrollment();
         let item = "fixture/default/ALPHA";
         let replica =
             LocalReplica::new(&enrollment, BTreeMap::from([(slot, item.into())])).unwrap();
@@ -389,5 +544,61 @@ mod tests {
                 .unwrap(),
             original_history + 1
         );
+    }
+
+    #[test]
+    fn confirmed_writer_checkpoints_reach_a_separate_replica_through_the_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut secrets, mut writer_db) = fixture_database(&dir.path().join("writer.db"));
+        let (_, mut follower_db) = fixture_database(&dir.path().join("follower.db"));
+        let (enrollment, slot, writer, follower) = fixture_enrollment();
+        let item = "fixture/default/ALPHA";
+        let replica =
+            LocalReplica::new(&enrollment, BTreeMap::from([(slot, item.into())])).unwrap();
+        let relay_path = dir.path().join("relay");
+        std::fs::create_dir(&relay_path).unwrap();
+        let relay = DirectoryRelay::open(&relay_path, enrollment.digest()).unwrap();
+        let value = SecretBytes::from_slice(b"synthetic writer value\0");
+        secrets.set("ALPHA", value.clone()).unwrap();
+
+        for expected in [Some(value), None] {
+            if expected.is_none() {
+                secrets.delete("ALPHA").unwrap();
+            }
+            let writer_audit = Uuid::new_v4();
+            let sequence = replica
+                .capture_checkpoint(&mut writer_db, &writer, writer_audit)
+                .unwrap();
+            assert_eq!(
+                replica.pending_capture_audit(&writer_db).unwrap(),
+                Some(writer_audit)
+            );
+            assert!(replica.outbound(&writer_db, sequence).unwrap().is_none());
+            assert!(matches!(
+                replica.capture_checkpoint(&mut writer_db, &writer, Uuid::new_v4()),
+                Err(StorageError::PendingAudit)
+            ));
+            replica.confirm_capture(&writer_db, writer_audit).unwrap();
+
+            let bytes = replica.outbound(&writer_db, sequence).unwrap().unwrap();
+            let position = NonZeroU64::new(sequence).unwrap();
+            assert_eq!(relay.publish(position, &bytes).unwrap(), Published::Added);
+            let incoming = relay.fetch(position).unwrap().unwrap();
+            let import_audit = Uuid::new_v4();
+            assert_eq!(
+                replica
+                    .apply(&mut follower_db, &incoming, &follower, import_audit)
+                    .unwrap(),
+                ApplyOutcome::AwaitingAudit
+            );
+            replica.confirm_audit(&follower_db, import_audit).unwrap();
+            let stored = follower_db
+                .query_row("SELECT value FROM secrets WHERE item = ?1", [item], |row| {
+                    Ok(SecretBytes::from_slice(row.get_ref(0)?.as_bytes()?))
+                })
+                .optional()
+                .unwrap();
+            assert_eq!(stored, expected);
+        }
     }
 }

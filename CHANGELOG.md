@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pending audit receipt together.
 - Add a directory mailbox for transporting sealed envelopes with idempotent
   retries and position conflict detection.
+- Capture approved SQLite slots as a sealed checkpoint and release its
+  ciphertext from the outbox after audit confirmation.
 
 - On an installer-managed single vault, `sudo-secretspec amend-declarations`
   (0.21.1-sudo.16+) applies a reviewed declaration document against the current runtime digest.
