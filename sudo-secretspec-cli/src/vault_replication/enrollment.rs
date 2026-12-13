@@ -137,7 +137,7 @@ impl VerifiedEnrollment {
         &self.slots
     }
 
-    pub fn seal(
+    pub(super) fn seal(
         &self,
         cursor: Cursor,
         payload: &SecretBytes,
@@ -146,7 +146,7 @@ impl VerifiedEnrollment {
         self.stream.seal(cursor, payload, signer, &self.recipients)
     }
 
-    pub fn open(
+    pub(super) fn open(
         &self,
         cursor: Cursor,
         envelope: &[u8],

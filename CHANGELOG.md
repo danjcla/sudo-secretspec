@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replication.
 - Bind replication writer and recipient keys to an offline-signed enrollment
   with a pinned group, epoch and credential slot list.
+- Validate replication batches against the enrolled slot list and preserve
+  explicit deletions in a complete checkpoint.
 
 - On an installer-managed single vault, `sudo-secretspec amend-declarations`
   (0.21.1-sudo.16+) applies a reviewed declaration document against the current runtime digest.
