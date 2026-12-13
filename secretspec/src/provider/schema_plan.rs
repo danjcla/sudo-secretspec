@@ -70,6 +70,9 @@ pub fn plan_hops(found: i64, target: i64, hops: &[Hop]) -> Result<Vec<Hop>, Plan
 /// True when every integer from `epoch` to `target` has a hop.
 ///
 /// `epoch == target` is complete with no hops: that build is the baseline.
+/// Called from the history store's tests on every build; a release that
+/// forgets to register its hop fails there, not in the field.
+#[allow(dead_code)]
 pub fn registry_is_complete(epoch: i64, target: i64, hops: &[Hop]) -> Result<(), PlanError> {
     if epoch > target {
         return Err(PlanError::NewerThanSelf {

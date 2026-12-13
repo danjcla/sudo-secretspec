@@ -13,12 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declaration.
 
 - `sudo-secretspec upgrade` activates the boundary from the package the
-  package manager already staged, so an upgrade from the release that ships
-  this change to any later one needs no intermediate releases installed: the
-  newest package copy runs `install`, and the history store applies every
-  registered schema step on its next open. A staged copy older than the
-  installed boundary is refused rather than downgrading. NixOS keeps its
-  declarative rebuild path.
+  package manager already staged: the newest package copy runs `install`,
+  after refusing a downgrade, an unverifiable boundary, or a boundary absent
+  entirely, and the installed stores refuse unsupported versions before any
+  persistent pragma or schema change. The advertised skip-version guarantee
+  waits for the remaining pieces: a compatibility preflight of the installed
+  stores before binaries swap, a crash-safe install journal with an immutable
+  rollback baseline, and a rollback schema guard. Until those land, this
+  release ships the per-store migration primitives, not the end-to-end
+  promise. NixOS keeps its declarative rebuild path.
 
 - History store schema changes now travel as an append-only step registry:
   a skipped release no longer leaves an unmigrated store behind, and a

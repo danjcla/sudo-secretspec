@@ -5,6 +5,16 @@
 //! manager may replace several versions at once; this command then runs
 //! `install` from that package, and each store applies every registered schema
 //! hop itself.
+//!
+//! Two trust rules shape this module. Discovery of staged media is
+//! unprivileged on purpose (the Homebrew prefix is operator-writable) and
+//! never reuses the installed-boundary probe, whose root-trust checks reject
+//! those paths. Activation, by contrast, is only allowed after the boundary
+//! it would replace is classified: absent, unverifiable, or at a release that
+//! the staged package may replace. A downgrade or an unverifiable boundary
+//! refuses before anything runs, and the same classification is re-validated
+//! as root inside the authenticated lifecycle lock (`install::run`), so the
+//! decision cannot be raced between this preflight and the elevated run.
 
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -12,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::platform::{self, Host};
-use crate::version_pair;
+use crate::version_pair::{self, StagedProbe};
 
 /// First on-disk contract that can jump to any later release.
 ///
@@ -33,57 +43,144 @@ pub enum Choice {
     Reexec(PathBuf),
 }
 
-/// Pick the package copy that should activate the boundary.
+/// The boundary `upgrade` would replace, classified from the protected config.
 ///
-/// `candidates` are `(path, version)` pairs the caller has already probed.
-/// A candidate older than the installed boundary is skipped, so a leftover
-/// keg cannot downgrade a newer boundary. Equal versions still activate:
-/// a package upgrade that has not yet run `install` reports the new version
-/// only after activation, and a same-version retry must be idempotent.
+/// A missing config and an unreadable one are deliberately different states:
+/// the first means there is nothing to upgrade (the explicit outcome is
+/// "run install"), the second means the boundary exists but its release
+/// cannot be verified, and activating over it would write without knowing
+/// what is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Boundary {
+    /// No installed config: nothing to upgrade yet.
+    Absent,
+    /// The config exists but its version stamp is missing or unreadable.
+    Unverifiable,
+    /// The boundary's recorded release.
+    At(String),
+}
+
+/// Classify the boundary from the protected config, without executing the
+/// installed broker: the stamp in the root-owned config is the honest record
+/// (`install.rs` reads it the same way).
+pub fn boundary_state(config_path: &Path) -> Boundary {
+    let Ok(meta) = std::fs::metadata(config_path) else {
+        return Boundary::Absent;
+    };
+    if !meta.is_file() {
+        return Boundary::Unverifiable;
+    }
+    let Ok(content) = std::fs::read_to_string(config_path) else {
+        return Boundary::Unverifiable;
+    };
+    match crate::config::Config::parse(&content) {
+        Ok(config) => match config.version {
+            Some(version) => Boundary::At(version),
+            // A config that parses but predates the version stamp: the
+            // boundary exists and its release cannot be verified here.
+            None => Boundary::Unverifiable,
+        },
+        Err(_) => Boundary::Unverifiable,
+    }
+}
+
+/// Pick the package copy that should activate the boundary, or refuse.
+///
+/// `candidates` are `(path, version)` pairs the caller probed through the
+/// unprivileged staged-media path. The boundary is checked *before* any
+/// activation is returned: absent and unverifiable boundaries refuse with
+/// distinct messages, and a candidate (or this process itself, when it is the
+/// media) older than the boundary refuses as a downgrade. Equal versions
+/// still activate: a package upgrade that has not yet run `install` reports
+/// the new version only after activation, and a same-version retry must be
+/// idempotent.
 pub fn choose(
     current_is_media: bool,
-    installed: Option<&str>,
+    self_version: &str,
+    boundary: &Boundary,
     candidates: &[(PathBuf, String)],
 ) -> Result<Choice, String> {
-    if current_is_media {
-        return Ok(Choice::ActivateHere);
-    }
-    let mut best: Option<(PathBuf, String)> = None;
-    let mut skipped_older = 0usize;
-    for (path, version) in candidates {
-        if version_pair::release_version(version).is_none() {
-            continue;
+    match boundary {
+        Boundary::Absent => {
+            return Err(
+                "no boundary is installed yet, so there is nothing to upgrade. Run `install` \
+                 from the package media to set one up; on macOS: \
+                 \"$(brew --prefix)/opt/sudo-secretspec/libexec/sudo-secretspec install\"; \
+                 on Debian or Ubuntu: sudo \
+                 /usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec install"
+                    .into(),
+            );
         }
-        if let Some(installed) = installed {
-            if version_pair::is_older_release(version, installed) == Some(true) {
-                skipped_older += 1;
+        Boundary::Unverifiable => {
+            return Err(
+                "cannot verify the release of the installed boundary; nothing was changed. \
+                 Run `sudo-secretspec doctor` to inspect it, then install from the package media \
+                 after reviewing its output"
+                    .into(),
+            );
+        }
+        Boundary::At(_) => {}
+    }
+
+    // Which release would activate: this process itself, when it is the
+    // staged media, else the newest usable package copy.
+    let activation: Option<(PathBuf, String)> = if current_is_media {
+        Some((PathBuf::from("this media"), self_version.to_string()))
+    } else {
+        let mut best: Option<(PathBuf, String)> = None;
+        let mut skipped_older = 0usize;
+        for (path, version) in candidates {
+            if version_pair::release_version(version).is_none() {
                 continue;
             }
+            if let Boundary::At(installed) = boundary {
+                if version_pair::is_older_release(version, installed) == Some(true) {
+                    skipped_older += 1;
+                    continue;
+                }
+            }
+            let replace = match &best {
+                None => true,
+                Some((_, current)) => {
+                    version_pair::is_older_release(current, version) == Some(true)
+                }
+            };
+            if replace {
+                best = Some((path.clone(), version.clone()));
+            }
         }
-        let replace = match &best {
-            None => true,
-            Some((_, current)) => version_pair::is_older_release(current, version) == Some(true),
-        };
-        if replace {
-            best = Some((path.clone(), version.clone()));
+        if best.is_none() && skipped_older > 0 {
+            return Err(
+                "the staged package is older than the installed boundary; nothing was changed. \
+                 Install the newer package, then run `sudo-secretspec upgrade`."
+                    .into(),
+            );
         }
-    }
-    if let Some((path, _)) = best {
-        return Ok(Choice::Reexec(path));
-    }
-    if skipped_older > 0 {
+        best
+    };
+
+    let Some((path, version)) = activation else {
         return Err(
-            "the staged package is older than the installed boundary; nothing was changed. \
-             Install the newer package, then run `sudo-secretspec upgrade`."
+            "no package copy of sudo-secretspec was found. Install or upgrade the package, then \
+             retry `sudo-secretspec upgrade`. On macOS the copy is \
+             $(brew --prefix)/opt/sudo-secretspec/libexec/sudo-secretspec. On Debian or Ubuntu \
+             it is /usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec."
                 .into(),
         );
+    };
+    if let Boundary::At(installed) = boundary {
+        if version_pair::is_older_release(&version, installed) == Some(true) {
+            return Err(format!(
+                "refusing to downgrade the installed boundary from {installed} to {version}; \
+                 the staged package is older than the installed boundary"
+            ));
+        }
     }
-    Err(
-        "no package copy of sudo-secretspec was found. Install or upgrade the package, then retry \
-         `sudo-secretspec upgrade`. On macOS the copy is $(brew --prefix)/opt/sudo-secretspec/libexec/sudo-secretspec. \
-         On Debian or Ubuntu it is /usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec."
-            .into(),
-    )
+    if current_is_media {
+        Ok(Choice::ActivateHere)
+    } else {
+        Ok(Choice::Reexec(path))
+    }
 }
 
 /// Whether `current` is a package or tarball copy rather than the installed client.
@@ -116,6 +213,11 @@ fn same_file(left: &Path, right: &Path) -> bool {
 }
 
 /// Package copies this host can activate from, without running a package manager.
+///
+/// The macOS list covers both supported prefixes (`/opt/homebrew` on ARM64 and
+/// `/usr/local` on Intel) through the normal opt-to-keg layout. The paths are
+/// probed unprivileged by [`probed_candidates`]; they are never executed as
+/// root (`version_pair::probe_staged_media` refuses that).
 pub fn candidate_paths(host: Host) -> Vec<PathBuf> {
     match host {
         Host::NixOs => Vec::new(),
@@ -131,33 +233,40 @@ pub fn candidate_paths(host: Host) -> Vec<PathBuf> {
     }
 }
 
-/// Probe each existing candidate. A binary whose version is not a release id is omitted.
-pub fn probed_candidates(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
-    paths
-        .iter()
-        .filter_map(|path| {
-            let version = version_pair::installed_version(path)?;
-            Some((path.clone(), version))
-        })
-        .collect()
+/// Probe each candidate through the unprivileged staged-media path.
+///
+/// A candidate that is not usable media is skipped; a refusal (as root, over
+/// an operator-writable prefix) aborts the whole upgrade rather than being
+/// silently skipped.
+pub fn probed_candidates(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut found = Vec::new();
+    for path in paths {
+        match version_pair::probe_staged_media(path) {
+            StagedProbe::Version(version) => found.push((path.clone(), version)),
+            StagedProbe::NotStaged => {}
+            StagedProbe::Refused(message) => return Err(message),
+        }
+    }
+    Ok(found)
 }
 
 /// Re-exec the package copy, or return when this process should run `install`.
 ///
-/// `exec` does not return on success. The `Result` is only the failure to start
-/// that copy, or a refusal to downgrade or to guess a missing package.
+/// `exec` does not return on success. The `Result` is the failure to classify
+/// the boundary or the package (downgrade, unverifiable, absent), or the
+/// failure to start that copy.
 pub fn reexec_or_activate() -> Result<(), String> {
     let current = std::env::current_exe()
         .map_err(|error| format!("cannot resolve the running sudo-secretspec binary: {error}"))?;
     let installed_client = PathBuf::from(platform::client_path(platform::host()));
     let paths = candidate_paths(platform::host());
     let current_is_media = invoked_from_media(&current, &installed_client, &paths);
-    let installed = version_pair::installed_version(Path::new(platform::BROKER_PATH))
-        .or_else(|| version_pair::installed_client_version());
+    let boundary = boundary_state(Path::new(platform::CONFIG_PATH));
     match choose(
         current_is_media,
-        installed.as_deref(),
-        &probed_candidates(&paths),
+        version_pair::VERSION,
+        &boundary,
+        &probed_candidates(&paths)?,
     )? {
         Choice::ActivateHere => Ok(()),
         Choice::Reexec(path) => {
@@ -175,10 +284,14 @@ mod tests {
         (PathBuf::from(path), version.to_string())
     }
 
+    fn at(version: &str) -> Boundary {
+        Boundary::At(version.to_string())
+    }
+
     #[test]
     fn the_package_copy_activates_itself() {
         assert_eq!(
-            choose(true, Some("0.21.1-sudo.12"), &[]).unwrap(),
+            choose(true, version_pair::VERSION, &at("0.21.1-sudo.12"), &[]).unwrap(),
             Choice::ActivateHere
         );
     }
@@ -196,7 +309,13 @@ mod tests {
             ),
         ];
         assert_eq!(
-            choose(false, Some("0.21.1-sudo.14"), &candidates).unwrap(),
+            choose(
+                false,
+                version_pair::VERSION,
+                &at("0.21.1-sudo.14"),
+                &candidates
+            )
+            .unwrap(),
             Choice::Reexec(PathBuf::from(
                 "/opt/homebrew/opt/sudo-secretspec/libexec/sudo-secretspec"
             ))
@@ -204,9 +323,37 @@ mod tests {
     }
 
     #[test]
-    fn an_older_package_does_not_downgrade() {
+    fn self_media_older_than_the_boundary_refuses_before_activation() {
+        // The media route previously returned ActivateHere before any
+        // comparison: an old keg run after a newer activation would have
+        // downgraded. Refusal comes first now.
+        let error = choose(true, "0.21.1-sudo.14", &at("0.21.1-sudo.17"), &[]).unwrap_err();
+        assert!(error.contains("refusing to downgrade"), "{error}");
+        assert!(error.contains("0.21.1-sudo.14") && error.contains("0.21.1-sudo.17"));
+    }
+
+    #[test]
+    fn self_media_newer_or_equal_activates() {
+        assert_eq!(
+            choose(true, "0.21.1-sudo.18", &at("0.21.1-sudo.17"), &[]).unwrap(),
+            Choice::ActivateHere
+        );
+        assert_eq!(
+            choose(true, "0.21.1-sudo.17", &at("0.21.1-sudo.17"), &[]).unwrap(),
+            Choice::ActivateHere
+        );
+    }
+
+    #[test]
+    fn a_candidate_older_than_the_boundary_refuses() {
         let candidates = [pair("/opt/old", "0.21.1-sudo.12")];
-        let error = choose(false, Some("0.21.1-sudo.16"), &candidates).unwrap_err();
+        let error = choose(
+            false,
+            version_pair::VERSION,
+            &at("0.21.1-sudo.16"),
+            &candidates,
+        )
+        .unwrap_err();
         assert!(
             error.contains("older than the installed boundary"),
             "{error}"
@@ -217,14 +364,52 @@ mod tests {
     fn a_same_version_package_still_activates() {
         let candidates = [pair("/opt/same", "0.21.1-sudo.16")];
         assert!(matches!(
-            choose(false, Some("0.21.1-sudo.16"), &candidates).unwrap(),
+            choose(
+                false,
+                version_pair::VERSION,
+                &at("0.21.1-sudo.16"),
+                &candidates
+            )
+            .unwrap(),
             Choice::Reexec(_)
         ));
     }
 
     #[test]
+    fn an_unknown_boundary_version_refuses_distinctly_from_an_absent_one() {
+        let error = choose(true, version_pair::VERSION, &Boundary::Unverifiable, &[]).unwrap_err();
+        assert!(error.contains("cannot verify the release"), "{error}");
+        assert!(error.contains("doctor"));
+
+        let error = choose(true, version_pair::VERSION, &Boundary::Absent, &[]).unwrap_err();
+        assert!(error.contains("nothing to upgrade"), "{error}");
+        assert!(error.contains("install"), "{error}");
+        assert!(!error.contains("cannot verify"));
+    }
+
+    #[test]
     fn a_missing_package_names_the_command() {
-        let error = choose(false, None, &[]).unwrap_err();
-        assert!(error.contains("sudo-secretspec upgrade"), "{error}");
+        let error = choose(false, version_pair::VERSION, &at("0.21.1-sudo.12"), &[]).unwrap_err();
+        assert!(error.contains("no package copy"), "{error}");
+    }
+
+    #[test]
+    fn discovery_skips_unusable_media_and_filters_unknown_versions() {
+        let candidates = [
+            pair("/opt/broken", "untrusted input"),
+            pair("/opt/good", "0.21.1-sudo.18"),
+        ];
+        // An unparseable candidate version is filtered by choose, keeping the
+        // good one: unknown versions never silently permit a path.
+        assert_eq!(
+            choose(
+                false,
+                version_pair::VERSION,
+                &at("0.21.1-sudo.14"),
+                &candidates
+            )
+            .unwrap(),
+            Choice::Reexec(PathBuf::from("/opt/good"))
+        );
     }
 }

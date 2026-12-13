@@ -205,6 +205,37 @@ impl SqliteProvider {
                 self.config.path.display()
             ))
         })?;
+        // The version gate runs BEFORE any persistent PRAGMA or DDL: an
+        // unsupported store — newer than this build, or a pre-epoch shape with
+        // no hop — is refused with its bytes untouched. `journal_mode` is a
+        // persistent property of the file, so it must not precede the gate.
+        if self.config.history {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| {
+                    operation_error(format!(
+                        "failed to begin history schema transaction on '{}': {error}",
+                        self.config.path.display()
+                    ))
+                })?;
+            let result = prepare_history_tx(&tx);
+            match result {
+                Ok(()) => {
+                    tx.commit().map_err(|error| {
+                        operation_error(format!(
+                            "failed to commit history schema on '{}': {error}",
+                            self.config.path.display()
+                        ))
+                    })?;
+                }
+                Err(error) => {
+                    // Roll back so the refusal leaves the store byte-identical.
+                    let _ = tx.rollback();
+                    return Err(error);
+                }
+            }
+        }
+
         let init_sql = String::from(
             // `foreign_keys` is off by default and is a *per-connection* setting,
             // so without this the REFERENCES clauses on `captured_values` below
@@ -235,10 +266,11 @@ impl SqliteProvider {
             ))
         })?;
         if self.config.history {
-            // Hops run before `CREATE TABLE IF NOT EXISTS`. That statement is
-            // silent about a table that already exists in an older shape, so a
-            // jump must transform the old shape first.
-            prepare_history(&conn)?;
+            // Idempotent repair on top of the gate: the gate created or
+            // validated the schema in its own transaction, which is what
+            // orders every hop ahead of `CREATE TABLE IF NOT EXISTS` — that
+            // statement is silent about a table that already exists in an
+            // older shape.
             ensure_history_objects(&mut conn).map_err(|error| {
                 operation_error(format!(
                     "failed to finish history schema on '{}': {error}",
@@ -645,11 +677,29 @@ const HISTORY_EPOCH: i64 = 2;
 /// must add the missing hops here and in [`history_hop_sql`]. The newest
 /// binary then applies every hop, so an operator never installs the
 /// intermediate release just to migrate the store.
+///
+/// The registry is empty today. Before the first schema-changing hop ships,
+/// the rollback schema guard (snapshot metadata recording each store's
+/// maximum supported version) is an explicit release dependency: without it,
+/// restoring an old pair over a store the old binaries cannot read would be
+/// a data-loss path.
 const HISTORY_HOPS: &[super::schema_plan::Hop] = &[];
 
-/// Create the current history tables, applying any registered hops first.
-fn prepare_history(conn: &Connection) -> Result<()> {
-    let version: i64 = conn
+/// Gate, hop and stamp the history schema in one immediate transaction.
+///
+/// Ordering guarantees, from the store review:
+///
+/// * Every refusal — newer-than-self, pre-epoch without a hop, a legacy shape
+///   this contract does not accept — happens before any write. The caller
+///   runs this inside its own immediate transaction and rolls it back on
+///   error, so a refused open leaves the file byte-identical.
+/// * The plan is computed from the stamp read **inside** this transaction,
+///   which holds the writer lock: the stamp cannot change between planning
+///   and applying.
+/// * Every planned hop's implementation is checked before any of them runs.
+/// * The shape validation that justifies a stamp commits with it.
+fn prepare_history_tx(tx: &Connection) -> Result<()> {
+    let version: i64 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| operation_error(e.to_string()))?;
 
@@ -666,32 +716,71 @@ fn prepare_history(conn: &Connection) -> Result<()> {
              and re-import them into a new database.",
         ));
     }
-    if version >= HISTORY_EPOCH && version < SCHEMA_VERSION {
-        let hops = super::schema_plan::plan_hops(version, SCHEMA_VERSION, HISTORY_HOPS)
-            .map_err(|error| operation_error(error.to_string()))?;
-        for hop in hops {
-            apply_history_hop(conn, hop)?;
-        }
-    }
 
-    conn.execute_batch(&history_schema())
-        .map_err(|e| operation_error(e.to_string()))?;
-
-    // A freshly created database reports 0 until it is stamped below, and is
-    // already in the current shape because `history_schema()` just built it.
-    // An old database also reports 0, and the difference between the two is
-    // whether the current columns are there. That pre-epoch layout has no hop.
-    if version == 0 && !has_current_shape(conn)? {
-        return Err(operation_error(
-            "this history database predates the current schema and cannot be \
-             upgraded in place. Export its secrets with a build that matches it \
-             and re-import them into a new database.",
-        ));
-    }
+    let mut version = version;
     if version == 0 {
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        // Version 0 is both "fresh" and "pre-versioning". The refused shape is
+        // a `captured_values` table that predates the history contract (no
+        // `blob_id`): those bytes were never given a hop. A base store with no
+        // history tables at all — the ordinary pre-history legacy vault — is
+        // completed with the current schema, as the previous gate did; the
+        // only change is that the validation of the refused shape now happens
+        // before anything is created.
+        let captured_exists: bool = tx
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_schema WHERE type = 'table' AND name = 'captured_values'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| operation_error(e.to_string()))?;
+        if captured_exists && !has_current_shape(tx)? {
+            return Err(operation_error(
+                "this history database predates the current schema and cannot be \
+                 upgraded in place. Export its secrets with a build that matches it \
+                 and re-import them into a new database.",
+            ));
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS secrets (\
+             item TEXT PRIMARY KEY,\
+             value BLOB NOT NULL\
+         ) STRICT;",
+        )
+        .map_err(|e| operation_error(e.to_string()))?;
+        tx.execute_batch(&history_schema())
+            .map_err(|e| operation_error(e.to_string()))?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            .map_err(|e| operation_error(e.to_string()))?;
+        version = SCHEMA_VERSION;
+    }
+
+    // Plan from the live stamp under the writer lock, and check every planned
+    // hop's implementation before executing any of them.
+    let planned = super::schema_plan::plan_hops(version, SCHEMA_VERSION, HISTORY_HOPS)
+        .map_err(|error| operation_error(error.to_string()))?;
+    let mut steps = Vec::with_capacity(planned.len());
+    for hop in planned {
+        let sql = history_hop_sql(hop).ok_or_else(|| {
+            operation_error(format!(
+                "history schema step {} -> {} is registered but has no SQL; the file was not modified",
+                hop.from, hop.to
+            ))
+        })?;
+        steps.push((hop, sql));
+    }
+    for (hop, sql) in steps {
+        tx.execute_batch(sql)
+            .map_err(|e| operation_error(e.to_string()))?;
+        tx.execute_batch(&format!("PRAGMA user_version = {};", hop.to))
             .map_err(|e| operation_error(e.to_string()))?;
     }
+
+    // Bring the current schema up (a no-op when the fresh path or the hops
+    // built it) and stamp current.
+    tx.execute_batch(&history_schema())
+        .map_err(|e| operation_error(e.to_string()))?;
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+        .map_err(|e| operation_error(e.to_string()))?;
     Ok(())
 }
 
@@ -699,28 +788,6 @@ fn history_hop_sql(hop: super::schema_plan::Hop) -> Option<&'static str> {
     match (hop.from, hop.to) {
         _ => None,
     }
-}
-
-/// Apply one hop and stamp its destination in the same transaction.
-///
-/// A crash before commit leaves the previous version, so the next open retries
-/// the same hop instead of skipping it.
-fn apply_history_hop(conn: &Connection, hop: super::schema_plan::Hop) -> Result<()> {
-    let sql = history_hop_sql(hop).ok_or_else(|| {
-        operation_error(format!(
-            "history schema step {} -> {} is registered but has no SQL; the file was not modified",
-            hop.from, hop.to
-        ))
-    })?;
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| operation_error(e.to_string()))?;
-    tx.execute_batch(sql)
-        .map_err(|e| operation_error(e.to_string()))?;
-    tx.execute_batch(&format!("PRAGMA user_version = {};", hop.to))
-        .map_err(|e| operation_error(e.to_string()))?;
-    tx.commit().map_err(|e| operation_error(e.to_string()))?;
-    Ok(())
 }
 
 /// Whether `captured_values` carries the column the current schema depends on.
@@ -2319,6 +2386,7 @@ mod tests {
         }
 
         let provider = history_provider(db_path.clone());
+        let before = std::fs::read(&db_path).unwrap();
         let error = provider
             .connection()
             .expect_err("an older database must be refused, not written to");
@@ -2335,6 +2403,10 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, 0, "a refused open must not stamp a version");
+        // Byte-identical: the refusal ran before journal_mode and before any
+        // DDL, so not even the file's pragma header changed.
+        let after = std::fs::read(&db_path).unwrap();
+        assert_eq!(before, after, "a refused open must not touch the file");
     }
 
     #[test]

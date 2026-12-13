@@ -66,6 +66,12 @@ pub struct InstallRequest {
     /// left to the caller's environment.
     pub profile: String,
     pub source_root: Option<PathBuf>,
+    /// Set only by the `upgrade` route: re-validate, inside the authenticated
+    /// lifecycle lock and before any artifact write, that the boundary being
+    /// replaced is present and verifiable, and refuse a downgrade. The
+    /// unprivileged preflight in `upgrade.rs` can be raced between its read
+    /// and elevation; this copy is the authoritative one.
+    pub upgrade_guard: bool,
 }
 
 impl InstallRequest {
@@ -83,8 +89,53 @@ impl InstallRequest {
             operator,
             profile: DEFAULT_PROFILE.into(),
             source_root: None,
+            upgrade_guard: false,
         }
     }
+}
+
+/// The upgrade route's in-lock boundary validation.
+///
+/// Absent, unverifiable and older boundaries are three distinct refusals:
+/// `upgrade` only replaces a boundary whose recorded release it can compare
+/// against, so a missing config, an unreadable one, or an older staged
+/// package each names exactly what stopped the activation.
+pub fn validate_upgrade_boundary(config_path: &Path) -> Result<(), InstallError> {
+    let content = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(InstallError::Denied(
+                "no boundary is installed yet, so there is nothing to upgrade; run `install` \
+                 from the package media to set one up"
+                    .into(),
+            ));
+        }
+        Err(error) => {
+            return Err(InstallError::Denied(format!(
+                "cannot read the installed boundary config {}: {error}",
+                config_path.display()
+            )));
+        }
+    };
+    let version = crate::config::Config::parse(&content)
+        .ok()
+        .and_then(|config| config.version);
+    let Some(previous) = version else {
+        return Err(InstallError::Denied(
+            "cannot verify the release of the installed boundary; nothing was changed. Run \
+             `sudo-secretspec doctor` to inspect it, then install from the package media after \
+             reviewing its output"
+                .into(),
+        ));
+    };
+    if version_pair::is_older_release(version_pair::VERSION, &previous) == Some(true) {
+        return Err(InstallError::Denied(format!(
+            "refusing to downgrade the installed boundary from {previous} to {}; the staged \
+             package is older than the installed boundary",
+            version_pair::VERSION
+        )));
+    }
+    Ok(())
 }
 
 /// Every absolute path the installer owns, with the mode it must be installed
@@ -1533,6 +1584,12 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
     } else {
         Some(crate::declarations::installation_lock()?)
     };
+    // The upgrade route's authoritative check, under the same lock the
+    // artifact writes run under: the unprivileged preflight cannot be raced
+    // past this one.
+    if req.upgrade_guard {
+        validate_upgrade_boundary(Path::new(CONFIG_PATH))?;
+    }
     let declaration_guard = crate::declarations::lifecycle_vault_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| InstallError::Denied(e.to_string()))?;
@@ -2729,6 +2786,59 @@ mod tests {
         // Without one it falls back to the running binary's grandparent, which
         // under `cargo test` is the target directory rather than a keg.
         assert!(resolve_source_root(None).is_ok());
+    }
+
+    #[test]
+    fn the_upgrade_guard_distinguishes_absent_unverifiable_and_downgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("sudo-secretspec.toml");
+
+        // Absent: no config at all.
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(error.to_string().contains("nothing to upgrade"), "{error}");
+
+        // Unverifiable: parses but predates the version stamp (the fixture
+        // helper never writes one).
+        fs::write(
+            &config,
+            installed_config("sudo-secretspec", DEFAULT_USER, DEFAULT_GROUP),
+        )
+        .unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot verify the release"),
+            "{error}"
+        );
+
+        // Unverifiable: not TOML at all.
+        fs::write(&config, "this is not toml {{{").unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot verify the release"),
+            "{error}"
+        );
+
+        // Downgrade: recorded release newer than this build.
+        let stamped = |recorded: &str| {
+            format!(
+                "{}version = \"{recorded}\"\n",
+                installed_config("sudo-secretspec", DEFAULT_USER, DEFAULT_GROUP)
+            )
+        };
+        fs::write(&config, stamped("9.9.9-sudo.9")).unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("refusing to downgrade"),
+            "{error}"
+        );
+
+        // Older recorded release: accepted.
+        fs::write(&config, stamped("0.19.1-sudo.1")).unwrap();
+        validate_upgrade_boundary(&config).unwrap();
+
+        // Same release: accepted (reinstall unchanged).
+        fs::write(&config, stamped(VERSION)).unwrap();
+        validate_upgrade_boundary(&config).unwrap();
     }
 
     #[test]

@@ -490,15 +490,14 @@ fn main() {
                 eprintln!("sudo-secretspec: {error}");
                 std::process::exit(2);
             }
-            run_install(
-                sudo_secretspec_cli::install::InstallRequest::from_cli(None, false, false),
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-            );
+            let mut req =
+                sudo_secretspec_cli::install::InstallRequest::from_cli(None, false, false);
+            // The elevated run re-validates the boundary under the lifecycle
+            // lock: refuse a downgrade or an unverifiable boundary before any
+            // artifact is written, even if the unprivileged preflight was
+            // raced.
+            req.upgrade_guard = true;
+            run_install(req, None, None, None, None, None, false);
         }
         Cmd::Install {
             declarations,
@@ -2026,10 +2025,13 @@ mod tests {
          <OPERATION>\n\nFor more information, try '--help'.\n";
 
     #[test]
-    fn an_older_broker_rejecting_the_digest_flag_gets_the_install_hint() {
+    fn an_older_broker_rejecting_the_digest_flag_gets_the_upgrade_hint() {
         let hint = broker_hint(2, OLD_BROKER_STDERR).expect("this is the case the hint is for");
-        assert!(hint.contains("sudo-secretspec install"), "{hint}");
+        assert!(hint.contains("sudo-secretspec upgrade"), "{hint}");
         assert!(hint.contains("predates"), "{hint}");
+        // The hint must not send the operator back to a plain install, which
+        // does not run from the package media and would self-source.
+        assert!(!hint.contains("sudo-secretspec install"), "{hint}");
     }
 
     #[test]
