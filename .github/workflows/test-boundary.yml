@@ -178,6 +178,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib platform::
+      - name: Test declaration amendment and recovery
+        run: |
+          cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib declarations::
       - name: Run the lifecycle
         env:
           SUDOERS_FILE: ${{ matrix.sudoers }}
@@ -201,6 +204,7 @@ jobs:
           revision = "1.0"
           [profiles.default]
           TEST_TOKEN = { description = "synthetic", required = false }
+          OTHER_TOKEN = { description = "out of scope", required = false }
           TOML
           test ! -e "$prefix"
           for path in $PRODUCTION_PATHS; do test ! -e "$path"; done
@@ -275,6 +279,58 @@ jobs:
           [[ "$snapshot" == "$prefix"/libexec/sudo-secretspec-rollback-* ]]
           sudo "$client" rollback "$snapshot"
           test "$("$client" get TEST_TOKEN --reason "after rollback")" = synthetic-value
+          # Exercise amendments against the same managed boundary that the
+          # normal broker reads, using synthetic values only.
+          reviewed="$RUNNER_TEMP/reviewed.toml"
+          cat > "$reviewed" <<'TOML'
+          [project]
+          name = "isolated-lifecycle"
+          revision = "1.0"
+          [profiles.default]
+          TEST_TOKEN = { description = "reviewed synthetic entry", required = false }
+          OTHER_TOKEN = { description = "out of scope", required = false }
+
+          [scopes.amendment-test]
+          secrets = ["TEST_TOKEN"]
+          TOML
+          reviewed=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$reviewed")
+          baseline=$(shasum -a 256 "$spec")
+          baseline=${baseline%% *}
+          args=(amend-declarations --reviewed-manifest "$reviewed"
+                --expected-runtime-sha256 "$baseline" --reason "synthetic lifecycle test")
+          # The logs are intentionally written by the unprivileged runner.
+          # shellcheck disable=SC2024
+          if sudo -k -n "$client" "${args[@]}" > "$RUNNER_TEMP/amend-no-auth.log" 2>&1; then
+            echo "unattended amendment unexpectedly succeeded" >&2
+            exit 1
+          fi
+          # shellcheck disable=SC2024
+          if sudo /usr/bin/env "$prefix/libexec/sudo-secretspec" "${args[@]}" \
+              > "$RUNNER_TEMP/amend-broker.log" 2>&1; then
+            echo "broker entry point accepted amendment" >&2
+            exit 1
+          fi
+          grep -F 'the privileged broker path serves only __broker and doctor' "$RUNNER_TEMP/amend-broker.log"
+          "$client" export-declarations --reason "compare before update" > "$RUNNER_TEMP/before.toml"
+          cmp "$spec" "$RUNNER_TEMP/before.toml"
+          printf '%s' synthetic-outside | "$client" set OTHER_TOKEN --reason "synthetic value outside scope"
+          sudo /usr/bin/env "SUDO_UID=$(id -u)" "SUDO_USER=$USER" "$client" "${args[@]}"
+          "$client" export-declarations --reason "compare reviewed bytes" > "$RUNNER_TEMP/after.toml"
+          cmp "$reviewed" "$RUNNER_TEMP/after.toml"
+          cmp "$reviewed" "$prefix/share/sudo-secretspec/secretspec.toml"
+          "$client" template-check --reason "after amendment"
+          "$client" audit-verify
+          test "$("$client" get OTHER_TOKEN --reason "unchanged value outside scope")" = synthetic-outside
+          "$client" run --scope amendment-test --reason "check exact scope" -- /bin/sh -c '
+            test "${TEST_TOKEN-}" = synthetic-value && test "${OTHER_TOKEN+x}" != x
+          '
+          # shellcheck disable=SC2024
+          if sudo /usr/bin/env "SUDO_UID=$(id -u)" "SUDO_USER=$USER" "$client" "${args[@]}" \
+              > "$RUNNER_TEMP/amend-stale.log" 2>&1; then
+            echo "amendment accepted a stale digest" >&2
+            exit 1
+          fi
+          grep -F 'runtime declaration digest changed' "$RUNNER_TEMP/amend-stale.log"
           sudo "$client" uninstall --non-interactive --purge-vault --remove-service-user
           # Empty directories may remain. Any other entry or a failed walk fails CI.
           test -x "${prefix%/*}"

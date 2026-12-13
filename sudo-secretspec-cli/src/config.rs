@@ -277,6 +277,14 @@ fn service_uid(user: &str) -> Result<u32, ConfigError> {
 /// into another pool's UID. Following a writable ancestor would let one service
 /// replace the executable or registry used by all the others.
 pub(crate) fn protect_shared_path(path: &Path) -> Result<(), ConfigError> {
+    protect_shared(path, false)
+}
+
+pub(crate) fn protect_shared_directory(path: &Path) -> Result<(), ConfigError> {
+    protect_shared(path, true)
+}
+
+fn protect_shared(path: &Path, directory: bool) -> Result<(), ConfigError> {
     let host = platform::host();
     // On macOS /etc and /var are public spellings of sealed /private paths.
     // Accept only the actual system aliases; a template's own symlink is
@@ -288,7 +296,7 @@ pub(crate) fn protect_shared_path(path: &Path) -> Result<(), ConfigError> {
                 if Path::new(alias).canonicalize()? != expected {
                     return Err(ConfigError::Invalid("unexpected system path alias"));
                 }
-                return protect_shared_path(&expected.join(suffix));
+                return protect_shared(&expected.join(suffix), directory);
             }
         }
     }
@@ -301,8 +309,8 @@ pub(crate) fn protect_shared_path(path: &Path) -> Result<(), ConfigError> {
             && meta.mode() & 0o1002 == 0o1000;
         if meta.uid() != 0
             || (meta.mode() & 0o022 != 0 && !sticky_store)
-            || (entry == path && !meta.is_file())
-            || (entry != path && !meta.is_dir())
+            || (entry == path && !directory && !meta.is_file())
+            || ((entry != path || directory) && !meta.is_dir())
             || crate::drift::has_extended_acl(host, entry)
         {
             return Err(ConfigError::Invalid(

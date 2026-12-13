@@ -152,6 +152,22 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
+    /// Apply a reviewed declaration amendment to an existing vault (unreleased).
+    ///
+    /// Requires authenticated sudo. Use --recover to reconcile an interrupted
+    /// amendment before continuing any broker or lifecycle operations.
+    AmendDeclarations {
+        /// Full reviewed declaration TOML at an absolute canonical path.
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        reviewed_manifest: Option<PathBuf>,
+        /// SHA-256 of the exact current runtime declaration bytes.
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        expected_runtime_sha256: Option<String>,
+        #[arg(long)]
+        recover: bool,
+        #[arg(long)]
+        reason: String,
+    },
     /// Install or adopt the privileged boundary.
     ///
     /// Typical short form:
@@ -341,6 +357,7 @@ fn main() {
             cli.cmd,
             Cmd::Backup { .. }
                 | Cmd::Doctor { .. }
+                | Cmd::AmendDeclarations { .. }
                 | Cmd::Install { .. }
                 | Cmd::Rollback { .. }
                 | Cmd::Uninstall { .. }
@@ -397,6 +414,43 @@ fn main() {
             scope,
             command,
         } => run_target(selector, &reason, scope.as_deref(), &command),
+        Cmd::AmendDeclarations {
+            reviewed_manifest,
+            expected_runtime_sha256,
+            recover,
+            reason,
+        } => {
+            require_imperative_installer("amend-declarations");
+            if unsafe { libc::geteuid() } != 0 {
+                let mut cmd = authenticated_sudo();
+                cmd.arg(platform::client_path(platform::host()))
+                    .arg("amend-declarations")
+                    .arg("--reason")
+                    .arg(&reason);
+                if recover {
+                    cmd.arg("--recover");
+                } else {
+                    cmd.arg("--reviewed-manifest")
+                        .arg(reviewed_manifest.as_ref().expect("required by clap"))
+                        .arg("--expected-runtime-sha256")
+                        .arg(expected_runtime_sha256.as_ref().expect("required by clap"));
+                }
+                eprintln!(
+                    "sudo-secretspec: cannot elevate declaration amendment: {}",
+                    cmd.exec()
+                );
+                std::process::exit(2);
+            }
+            if let Err(e) = sudo_secretspec_cli::declarations::run(
+                reviewed_manifest.as_deref(),
+                expected_runtime_sha256.as_deref(),
+                &reason,
+            ) {
+                eprintln!("sudo-secretspec: declaration amendment: {e}");
+                std::process::exit(2);
+            }
+            println!("Declaration amendment complete; run template-check to verify exact bytes.");
+        }
         Cmd::Install {
             declarations,
             dry_run,

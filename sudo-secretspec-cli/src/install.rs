@@ -1299,6 +1299,13 @@ fn grant_lines(operator: &str, service_user: &str, broker: &str, selector: &str)
     lines
 }
 
+/// Explicitly require authentication for this command even on hosts where an
+/// earlier general-purpose sudoers rule grants the operator NOPASSWD.
+fn amendment_grant(operator: &str, host: platform::Host) -> String {
+    let client = platform::client_path(host);
+    format!("{operator} ALL=(root) PASSWD: {client} amend-declarations *\n")
+}
+
 /// Sudoers policy for the operator.
 ///
 /// The grant is deliberately per-subcommand. A blanket `sudo-secretspec *`
@@ -1359,10 +1366,12 @@ pub fn sudoers_text(operator: &str, service_user: &str) -> String {
          Defaults!{PREFIX}/bin/sudo-secretspec timestamp_timeout=0\n\
          {grants}\
          {operator} ALL=(root) NOPASSWD: {broker} doctor\n\
-         {operator} ALL=(root) NOPASSWD: {broker} doctor *\n",
+         {operator} ALL=(root) NOPASSWD: {broker} doctor *\n\
+         {amendment}",
         secure_path = platform::secure_path(platform::Host::MacOs),
         grants = operator_grant_lines(operator, service_user, &broker),
         operator = operator,
+        amendment = amendment_grant(operator, platform::Host::MacOs),
     )
 }
 
@@ -1422,17 +1431,18 @@ pub fn nixos_sudoers_text(operator: &str, service_user: &str) -> Result<String, 
 /// `timestamp_timeout=0` so `install`/`uninstall`/`rollback`/`doctor` always
 /// ask for the operator's password, and `secure_path` names `/usr/bin` and the
 /// client directory. Nothing is granted for `install`, `uninstall`, `rollback`
-/// or `doctor`, and nothing is granted to `ALL`.
+/// or `doctor`. The amendment has an explicit PASSWD rule for the operator.
 pub fn linux_sudoers_text(operator: &str, service_user: &str) -> Result<String, String> {
     check_linux_principals(operator, service_user)?;
     let broker = platform::DEFAULT_BROKER_PATH;
     Ok(format!(
         "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path={secure_path},umask=0077,always_set_home,timestamp_timeout=0\n\
          Defaults!{client} timestamp_timeout=0\n\
-         {grants}",
+         {grants}{amendment}",
         secure_path = platform::secure_path(platform::Host::Linux),
         client = platform::client_path(platform::Host::Linux),
         grants = operator_grant_lines(operator, service_user, broker),
+        amendment = amendment_grant(operator, platform::Host::Linux),
     ))
 }
 
@@ -1484,6 +1494,7 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         return Err(InstallError::Denied(message));
     }
     require_root(host)?;
+    let _declaration_guard = crate::declarations::boundary_guard(true, false)?;
     crate::config::require_single_pool_installation()
         .map_err(|e| InstallError::Denied(e.to_string()))?;
     if host == platform::Host::Linux {
@@ -1713,6 +1724,12 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         }
     }
     prepare_install_dir(&share)?;
+    // On the first install there was no share directory to lock at entry.
+    let _bootstrap_guard = if _declaration_guard.is_none() {
+        crate::declarations::boundary_guard(true, false)?
+    } else {
+        None
+    };
 
     // Preserve the outgoing artifacts before anything is overwritten, so the
     // snapshot this install reports is actually restorable.

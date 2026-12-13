@@ -235,7 +235,7 @@ fn require_service_user(service_uid: u32) -> Result<(), i32> {
 /// dotenv that holds their values. Ownership, mode, and the resolved path chain
 /// are all enforced here rather than being left to `doctor`, which is
 /// out-of-band, non-repairing, and may never have run.
-fn require_boundary(cfg: &Config, service_uid: u32) -> Result<(), i32> {
+pub(crate) fn require_boundary(cfg: &Config, service_uid: u32) -> Result<(), i32> {
     let vault = &cfg.vault;
     let meta = std::fs::symlink_metadata(vault).map_err(|e| {
         eprintln!("broker: vault unreadable: {e}");
@@ -766,6 +766,14 @@ fn run(broker: &Broker) -> Result<(), i32> {
     match broker.operation.as_str() {
         "audit-verify" => run_audit_verify(&cfg, service_uid),
         op if SOURCE_OPS.contains(&op) => {
+            let _declaration_guard = crate::declarations::boundary_guard(
+                matches!(op, "source-add" | "source-undeclare"),
+                false,
+            )
+            .map_err(|e| {
+                eprintln!("broker: {e}");
+                2
+            })?;
             require_boundary(&cfg, service_uid)?;
             // The group the vault itself carries, not the one named in the
             // config: `audit::open_connection` already reassigns the ledger to
