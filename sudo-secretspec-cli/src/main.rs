@@ -152,6 +152,25 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
+    /// Apply a reviewed declaration amendment to an existing vault (0.21.1-sudo.16+).
+    ///
+    /// Requires authenticated sudo. Use --recover to reconcile an interrupted
+    /// amendment before continuing any broker or lifecycle operations.
+    AmendDeclarations {
+        /// Full reviewed declaration TOML at an absolute canonical path.
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        reviewed_manifest: Option<PathBuf>,
+        /// SHA-256 of the exact reviewed declaration file.
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        reviewed_sha256: Option<String>,
+        /// SHA-256 of the exact current runtime declaration bytes.
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        expected_runtime_sha256: Option<String>,
+        #[arg(long)]
+        recover: bool,
+        #[arg(long)]
+        reason: String,
+    },
     /// Install or adopt the privileged boundary.
     ///
     /// Typical short form:
@@ -341,6 +360,7 @@ fn main() {
             cli.cmd,
             Cmd::Backup { .. }
                 | Cmd::Doctor { .. }
+                | Cmd::AmendDeclarations { .. }
                 | Cmd::Install { .. }
                 | Cmd::Rollback { .. }
                 | Cmd::Uninstall { .. }
@@ -397,6 +417,62 @@ fn main() {
             scope,
             command,
         } => run_target(selector, &reason, scope.as_deref(), &command),
+        Cmd::AmendDeclarations {
+            reviewed_manifest,
+            reviewed_sha256,
+            expected_runtime_sha256,
+            recover,
+            reason,
+        } => {
+            require_imperative_installer("amend-declarations");
+            if unsafe { libc::geteuid() } != 0 {
+                let mut cmd = authenticated_sudo();
+                cmd.arg(platform::client_path(platform::host()))
+                    .arg("amend-declarations")
+                    .arg("--reason")
+                    .arg(&reason);
+                if recover {
+                    cmd.arg("--recover");
+                } else {
+                    cmd.arg("--reviewed-manifest")
+                        .arg(reviewed_manifest.as_ref().expect("required by clap"))
+                        .arg("--reviewed-sha256")
+                        .arg(reviewed_sha256.as_ref().expect("required by clap"))
+                        .arg("--expected-runtime-sha256")
+                        .arg(expected_runtime_sha256.as_ref().expect("required by clap"));
+                }
+                eprintln!(
+                    "sudo-secretspec: cannot elevate declaration amendment: {}",
+                    cmd.exec()
+                );
+                std::process::exit(2);
+            }
+            let amendment = if recover {
+                None
+            } else {
+                Some(sudo_secretspec_cli::declarations::Amendment {
+                    path: reviewed_manifest.as_deref().expect("required by clap"),
+                    reviewed_sha: reviewed_sha256.as_deref().expect("required by clap"),
+                    runtime_sha: expected_runtime_sha256
+                        .as_deref()
+                        .expect("required by clap"),
+                })
+            };
+            use sudo_secretspec_cli::declarations::AmendmentOutcome;
+            let message = match sudo_secretspec_cli::declarations::run(amendment, &reason) {
+                Ok(AmendmentOutcome::Applied) => "Declaration amendment applied.",
+                Ok(AmendmentOutcome::Kept) => "Recovery kept the committed declaration amendment.",
+                Ok(AmendmentOutcome::RolledBack) => "Recovery restored the previous declarations.",
+                Ok(AmendmentOutcome::Discarded) => {
+                    "Recovery cleared a journal created before changes."
+                }
+                Err(e) => {
+                    eprintln!("sudo-secretspec: declaration amendment: {e}");
+                    std::process::exit(2);
+                }
+            };
+            println!("{message} Run template-check to verify exact bytes.");
+        }
         Cmd::Install {
             declarations,
             dry_run,

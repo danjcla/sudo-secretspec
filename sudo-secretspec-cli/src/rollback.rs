@@ -49,6 +49,8 @@ fn require_root() -> Result<(), RollbackError> {
 /// turned into an arbitrary root-owned write. The snapshot is never executed.
 pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
     require_root()?;
+    let _installation_guard = crate::declarations::installation_lock()?;
+    let declaration_guard = crate::declarations::lifecycle_vault_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| RollbackError::Denied(e.to_string()))?;
     let snapshot = fs::canonicalize(snapshot)
@@ -86,6 +88,10 @@ pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
     if layout.has_named_pools {
         return Err(RollbackError::Denied(crate::config::MANAGED_POOLS.into()));
     }
+    let _incoming_guard = crate::declarations::incoming_vault_guard(
+        &layout.vault_realpath,
+        declaration_guard.as_ref(),
+    )?;
     for (prior, dest, mode) in pairs.iter().rev() {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;

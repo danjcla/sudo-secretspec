@@ -186,6 +186,34 @@ audit ledger. Consumer declarations use `encoding = "base64"` so binary values
 can cross the provider protocol's text field. The endpoint is built and
 registered separately. See the [endpoint build and registration instructions](../privileged-endpoint-proto/README.md).
 
+## Amend an existing vault’s declarations (0.21.1-sudo.16+)
+
+For a single vault installed on macOS or ordinary Linux, export the value-free
+runtime declarations with `export-declarations --reason "<why>"`. Compute the
+SHA-256 of those exact bytes. Review a complete replacement TOML that changes
+the descriptions of existing explicitly optional entries and adds one new
+scope listing exactly those entries. Compute the SHA-256 of the reviewed file.
+Keep it operator-owned, with no extended ACLs or group or world write access.
+Use its canonical absolute path.
+
+```sh
+sudo-secretspec amend-declarations \
+  --reviewed-manifest /absolute/path/reviewed.toml \
+  --reviewed-sha256 <reviewed-sha256> \
+  --expected-runtime-sha256 <runtime-sha256> \
+  --reason "Apply the reviewed declaration amendment"
+```
+
+Use the installed public client to authenticate. The runtime, installed
+comparison copy, and installed comparison digest must agree before the
+change. After success, verify the bytes with `template-check --reason "<why>"`.
+If interrupted, the broker holds credential operations while a recovery
+record remains. Run `sudo-secretspec amend-declarations --recover --reason
+"<why>"` to reconcile the files with the durable audit outcome. Recovery
+reports whether it kept the amendment, restored the previous declarations,
+or cleared a journal written before changes. Keep the tracked declaration
+source in sync for later installs.
+
 ## What gets installed
 
 | Path | Role |

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- On an installer-managed single vault, `sudo-secretspec amend-declarations`
+  (0.21.1-sudo.16+) applies a reviewed declaration document against the current runtime digest.
+  It can amend optional descriptions and add a matching explicit scope without
+  reading or rewriting stored credentials. It requires authenticated sudo.
+
 - Credential operations refuse to run when the installed `sudo-secretspec`
   client and privileged broker report different releases (0.21.1-sudo.14+).
   `doctor` reports both deployed versions, and `install` verifies both copies

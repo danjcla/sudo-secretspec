@@ -2,6 +2,7 @@ pub mod audit;
 pub mod backup;
 pub mod broker;
 pub mod config;
+pub mod declarations;
 pub mod drift;
 pub mod history;
 pub mod inflight;

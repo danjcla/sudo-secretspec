@@ -1372,6 +1372,44 @@ pub fn unterminated_attempt(
     Ok(attempt)
 }
 
+/// The authenticated amendment journal uses the recorded terminal event to
+/// decide whether to roll back or finish committing an interrupted write.
+pub(crate) fn last_operation_outcome(
+    directory: &Path,
+    uid: u32,
+    transaction: uuid::Uuid,
+    operation: &str,
+) -> Result<Option<Outcome>, AuditError> {
+    match std::fs::symlink_metadata(directory.join(DB_NAME)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let conn = open_connection(
+        directory,
+        DB_NAME,
+        Some(uid),
+        VerifyMode::ReadOnly,
+        READ_BUSY_TIMEOUT,
+    )?;
+    let mut rows = conn.prepare(
+        "SELECT operation, phase FROM events WHERE transaction_id = ?1 ORDER BY sequence DESC LIMIT 1",
+    )?;
+    let mut row = rows.query([transaction.to_string()])?;
+    let Some(row) = row.next()? else {
+        return Ok(None);
+    };
+    if row.get::<_, String>(0)? != operation {
+        return Err(AuditError::Denied(
+            "recovery audit operation does not match".into(),
+        ));
+    }
+    let phase = row.get::<_, String>(1)?;
+    Outcome::from_label(&phase)
+        .map(Some)
+        .ok_or_else(|| AuditError::Denied("invalid recovery audit outcome".into()))
+}
+
 /// SQLite's unix VFS takes `RESERVED` as a POSIX write lock on the single byte
 /// after its `PENDING_BYTE` (`0x40000000`). A writer holds it from `BEGIN
 /// IMMEDIATE` until its commit finishes, and every other writer needs it.
