@@ -51,7 +51,10 @@ impl Enrollment {
     /// Sign an enrollment in the offline administration environment after
     /// verifying the recipients and their proof of key possession.
     pub fn sign(&self, root: &SigningKey) -> Result<Vec<u8>, EnrollmentError> {
-        self.validated_keys()?;
+        let (writer, _) = self.validated_keys()?;
+        if writer == root.verifying_key() {
+            return Err(EnrollmentError::Invalid);
+        }
         let json = serde_json::to_vec(self).map_err(|_| EnrollmentError::Invalid)?;
         if MAGIC.len() + json.len() + SIGNATURE_LEN > MAX_DOCUMENT {
             return Err(EnrollmentError::Invalid);
@@ -170,6 +173,9 @@ impl VerifiedEnrollment {
         let document: Enrollment =
             serde_json::from_slice(&signed[MAGIC.len()..]).map_err(|_| EnrollmentError::Invalid)?;
         let (writer, recipients) = document.validated_keys()?;
+        if writer == root {
+            return Err(EnrollmentError::Invalid);
+        }
         let verified = Self {
             stream: Stream {
                 group: document.group,
@@ -237,6 +243,30 @@ mod tests {
         assert!(matches!(
             enrollment.open(Cursor::default(), &sealed.bytes, &recipient),
             Ok(Opened::Next { payload: value, .. }) if value == payload
+        ));
+    }
+
+    #[test]
+    fn rejects_an_enrollment_that_uses_the_root_as_its_online_writer() {
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let document = document(&Identity::generate(), &root);
+        assert!(matches!(
+            document.sign(&root),
+            Err(EnrollmentError::Invalid)
+        ));
+
+        let mut bytes = Vec::from(MAGIC.as_slice());
+        bytes.extend_from_slice(&serde_json::to_vec(&document).unwrap());
+        let signature = root.sign(&bytes);
+        bytes.extend_from_slice(&signature.to_bytes());
+        assert!(matches!(
+            VerifiedEnrollment::from_pin(
+                &bytes,
+                root.verifying_key(),
+                document.group,
+                Sha256::digest(&bytes).into(),
+            ),
+            Err(EnrollmentError::Invalid)
         ));
     }
 
