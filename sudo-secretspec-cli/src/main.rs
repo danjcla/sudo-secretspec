@@ -160,6 +160,9 @@ enum Cmd {
         /// Full reviewed declaration TOML at an absolute canonical path.
         #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
         reviewed_manifest: Option<PathBuf>,
+        /// SHA-256 of the exact reviewed declaration file.
+        #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
+        reviewed_sha256: Option<String>,
         /// SHA-256 of the exact current runtime declaration bytes.
         #[arg(long, required_unless_present = "recover", conflicts_with = "recover")]
         expected_runtime_sha256: Option<String>,
@@ -416,6 +419,7 @@ fn main() {
         } => run_target(selector, &reason, scope.as_deref(), &command),
         Cmd::AmendDeclarations {
             reviewed_manifest,
+            reviewed_sha256,
             expected_runtime_sha256,
             recover,
             reason,
@@ -432,6 +436,8 @@ fn main() {
                 } else {
                     cmd.arg("--reviewed-manifest")
                         .arg(reviewed_manifest.as_ref().expect("required by clap"))
+                        .arg("--reviewed-sha256")
+                        .arg(reviewed_sha256.as_ref().expect("required by clap"))
                         .arg("--expected-runtime-sha256")
                         .arg(expected_runtime_sha256.as_ref().expect("required by clap"));
                 }
@@ -441,11 +447,18 @@ fn main() {
                 );
                 std::process::exit(2);
             }
-            if let Err(e) = sudo_secretspec_cli::declarations::run(
-                reviewed_manifest.as_deref(),
-                expected_runtime_sha256.as_deref(),
-                &reason,
-            ) {
+            let amendment = if recover {
+                None
+            } else {
+                Some(sudo_secretspec_cli::declarations::Amendment {
+                    path: reviewed_manifest.as_deref().expect("required by clap"),
+                    reviewed_sha: reviewed_sha256.as_deref().expect("required by clap"),
+                    runtime_sha: expected_runtime_sha256
+                        .as_deref()
+                        .expect("required by clap"),
+                })
+            };
+            if let Err(e) = sudo_secretspec_cli::declarations::run(amendment, &reason) {
                 eprintln!("sudo-secretspec: declaration amendment: {e}");
                 std::process::exit(2);
             }

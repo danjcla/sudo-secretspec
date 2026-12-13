@@ -82,6 +82,10 @@ fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(dir)?;
+    let meta = file.metadata()?;
+    if meta.mode() & 0o7777 != 0o700 {
+        return Err(denied("vault lock requires a private mode-0700 directory"));
+    }
     let mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -525,8 +529,22 @@ fn apply(
     layout.remove_journal()
 }
 
+/// The exact reviewed declaration bytes and the installed baseline they amend.
+pub struct Amendment<'a> {
+    pub path: &'a Path,
+    pub reviewed_sha: &'a str,
+    pub runtime_sha: &'a str,
+}
+
+fn is_sha256(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 /// Entry point for the authenticated public CLI only.
-pub fn run(reviewed: Option<&Path>, expected: Option<&str>, reason: &str) -> io::Result<()> {
+pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(denied("declaration amendments require authenticated root"));
     }
@@ -603,14 +621,16 @@ pub fn run(reviewed: Option<&Path>, expected: Option<&str>, reason: &str) -> io:
     }
     let reason = crate::broker::reason_sha256(reason)
         .ok_or_else(|| denied("a nonempty audit reason is required"))?;
-    match (reviewed, expected) {
-        (Some(path), Some(expected)) => {
-            if expected.len() != 64
-                || !expected
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                return Err(denied("expected runtime digest must be lowercase SHA-256"));
+    match reviewed {
+        Some(Amendment {
+            path,
+            reviewed_sha,
+            runtime_sha,
+        }) => {
+            if !is_sha256(runtime_sha) || !is_sha256(reviewed_sha) {
+                return Err(denied(
+                    "reviewed and runtime digests must be lowercase SHA-256",
+                ));
             }
             if !path.is_absolute() || path.canonicalize()? != path {
                 return Err(denied(
@@ -622,7 +642,10 @@ pub fn run(reviewed: Option<&Path>, expected: Option<&str>, reason: &str) -> io:
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
             let meta = fs::symlink_metadata(path)?;
-            if meta.uid() != owner || meta.mode() & 0o022 != 0 {
+            if meta.uid() != owner
+                || meta.mode() & 0o022 != 0
+                || crate::drift::has_extended_acl(host, path)
+            {
                 return Err(denied(
                     "reviewed input must belong to the invoking operator",
                 ));
@@ -636,13 +659,13 @@ pub fn run(reviewed: Option<&Path>, expected: Option<&str>, reason: &str) -> io:
                     mode: meta.mode() & 0o7777,
                 }),
             )?;
+            if digest(after.as_bytes()) != reviewed_sha {
+                return Err(denied("reviewed declaration digest changed"));
+            }
             let actor = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
-            apply(&layout, &cfg.profile, expected, after, actor, reason)
+            apply(&layout, &cfg.profile, runtime_sha, after, actor, reason)
         }
-        (None, None) => recover(&layout, &cfg.profile),
-        _ => Err(denied(
-            "a reviewed file and expected digest are both required",
-        )),
+        None => recover(&layout, &cfg.profile),
     }
 }
 
@@ -931,6 +954,13 @@ secrets = ["UNCHANGED"]
                 0
             );
         }
+    }
+
+    #[test]
+    fn refuses_a_lock_that_unrelated_users_could_open() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(lock_directory(dir.path(), true).is_err());
     }
 
     #[test]

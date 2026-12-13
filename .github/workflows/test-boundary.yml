@@ -296,7 +296,9 @@ jobs:
           reviewed=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$reviewed")
           baseline=$(shasum -a 256 "$spec")
           baseline=${baseline%% *}
-          args=(amend-declarations --reviewed-manifest "$reviewed"
+          reviewed_sha=$(shasum -a 256 "$reviewed")
+          reviewed_sha=${reviewed_sha%% *}
+          args=(amend-declarations --reviewed-manifest "$reviewed" --reviewed-sha256 "$reviewed_sha"
                 --expected-runtime-sha256 "$baseline" --reason "synthetic lifecycle test")
           # The logs are intentionally written by the unprivileged runner.
           # shellcheck disable=SC2024
@@ -314,6 +316,28 @@ jobs:
           "$client" export-declarations --reason "compare before update" > "$RUNNER_TEMP/before.toml"
           cmp "$spec" "$RUNNER_TEMP/before.toml"
           printf '%s' synthetic-outside | "$client" set OTHER_TOKEN --reason "synthetic value outside scope"
+          # A post-review byte change must fail before the runtime is written.
+          cp "$reviewed" "$RUNNER_TEMP/original-review.toml"
+          printf '\n# post-review change\n' >> "$reviewed"
+          # shellcheck disable=SC2024
+          if sudo /usr/bin/env "SUDO_UID=$(id -u)" "SUDO_USER=$USER" "$client" "${args[@]}" \
+              > "$RUNNER_TEMP/amend-input-drift.log" 2>&1; then
+            echo "amendment accepted unreviewed bytes" >&2
+            exit 1
+          fi
+          grep -F 'reviewed declaration digest changed' "$RUNNER_TEMP/amend-input-drift.log"
+          cp "$RUNNER_TEMP/original-review.toml" "$reviewed"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            setfacl -m "u:$SERVICE_ACCOUNT:r--" "$reviewed"
+            # shellcheck disable=SC2024
+            if sudo /usr/bin/env "SUDO_UID=$(id -u)" "SUDO_USER=$USER" "$client" "${args[@]}" \
+                > "$RUNNER_TEMP/amend-input-acl.log" 2>&1; then
+              echo "amendment accepted a reviewed file with an extended ACL" >&2
+              exit 1
+            fi
+            grep -F 'reviewed input must belong to the invoking operator' "$RUNNER_TEMP/amend-input-acl.log"
+            setfacl -b "$reviewed"
+          fi
           sudo /usr/bin/env "SUDO_UID=$(id -u)" "SUDO_USER=$USER" "$client" "${args[@]}"
           "$client" export-declarations --reason "compare reviewed bytes" > "$RUNNER_TEMP/after.toml"
           cmp "$reviewed" "$RUNNER_TEMP/after.toml"

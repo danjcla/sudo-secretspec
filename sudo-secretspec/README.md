@@ -192,12 +192,14 @@ For a single vault installed on macOS or ordinary Linux, export the value-free
 runtime declarations with `export-declarations --reason "<why>"`. Compute the
 SHA-256 of those exact bytes. Review a complete replacement TOML that changes
 the descriptions of existing explicitly optional entries and adds one new
-scope listing exactly those entries. Keep the reviewed file operator-owned
-with no group or world write access. Use its canonical absolute path.
+scope listing exactly those entries. Compute the SHA-256 of the reviewed file.
+Keep it operator-owned, with no extended ACLs or group or world write access.
+Use its canonical absolute path.
 
 ```sh
 sudo-secretspec amend-declarations \
   --reviewed-manifest /absolute/path/reviewed.toml \
+  --reviewed-sha256 <reviewed-sha256> \
   --expected-runtime-sha256 <runtime-sha256> \
   --reason "Apply the reviewed declaration amendment"
 ```
