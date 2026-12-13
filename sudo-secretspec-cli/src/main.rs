@@ -152,7 +152,7 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
-    /// Apply a reviewed declaration amendment to an existing vault (unreleased).
+    /// Apply a reviewed declaration amendment to an existing vault (0.21.1-sudo.16+).
     ///
     /// Requires authenticated sudo. Use --recover to reconcile an interrupted
     /// amendment before continuing any broker or lifecycle operations.

@@ -186,7 +186,7 @@ audit ledger. Consumer declarations use `encoding = "base64"` so binary values
 can cross the provider protocol's text field. The endpoint is built and
 registered separately. See the [endpoint build and registration instructions](../privileged-endpoint-proto/README.md).
 
-## Amend an existing vault’s declarations (unreleased)
+## Amend an existing vault’s declarations (0.21.1-sudo.16+)
 
 For a single vault installed on macOS or ordinary Linux, export the value-free
 runtime declarations with `export-declarations --reason "<why>"`. Compute the
