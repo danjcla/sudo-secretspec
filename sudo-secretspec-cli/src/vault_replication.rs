@@ -97,6 +97,9 @@ impl Stream {
         if signer.verifying_key() != self.writer {
             return Err(EnvelopeError::Signature);
         }
+        for recipient in recipients {
+            validate_recipient(recipient)?;
+        }
         let sequence = cursor
             .sequence
             .checked_add(1)
@@ -209,6 +212,17 @@ fn cursor_for(sequence: u64, bytes: &[u8]) -> Cursor {
     }
 }
 
+fn validate_recipient(recipient: &Recipient) -> Result<(), EnvelopeError> {
+    let (_, bytes) = bech32::decode(&recipient.to_string()).map_err(|_| EnvelopeError::Invalid)?;
+    let public_key = bytes.try_into().map_err(|_| EnvelopeError::Invalid)?;
+    // Check contributory behavior with a fixed public scalar before asking
+    // age to wrap a key. This probe uses no local private key or payload.
+    if x25519_dalek::x25519([42; 32], public_key) == [0; 32] {
+        return Err(EnvelopeError::Invalid);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +303,28 @@ mod tests {
         assert!(matches!(
             stream.open(empty, &sealed.bytes[..HEADER_LEN], &identity),
             Err(EnvelopeError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn refuses_out_of_policy_keys_and_input_limits() {
+        let (stream, signer, identity, payload) = fixture();
+        let empty = Cursor::default();
+        let outsider = SigningKey::from_bytes(&[99; 32]);
+        let encoded =
+            bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("age").unwrap(), &[0; 32]).unwrap();
+        let invalid_recipient = encoded.parse::<Recipient>().unwrap();
+        assert!(matches!(
+            stream.seal(empty, &payload, &signer, &[invalid_recipient]),
+            Err(EnvelopeError::Invalid)
+        ));
+        assert!(matches!(
+            stream.seal(empty, &payload, &outsider, &[identity.to_public()]),
+            Err(EnvelopeError::Signature)
+        ));
+        assert!(matches!(
+            stream.open(empty, &vec![0; MAX_WIRE + 1], &identity),
+            Err(EnvelopeError::Oversize)
         ));
     }
 
