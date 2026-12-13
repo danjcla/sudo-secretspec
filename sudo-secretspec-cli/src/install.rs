@@ -1724,12 +1724,8 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         }
     }
     prepare_install_dir(&share)?;
-    // On the first install there was no vault directory to lock at entry.
-    let _bootstrap_guard = if _declaration_guard.is_none() {
-        crate::declarations::boundary_guard(&vault_real, true, false)?
-    } else {
-        None
-    };
+    let _incoming_guard =
+        crate::declarations::incoming_vault_guard(&vault_real, _declaration_guard.as_ref())?;
 
     // Preserve the outgoing artifacts before anything is overwritten, so the
     // snapshot this install reports is actually restorable.

@@ -77,6 +77,31 @@ pub(crate) fn lifecycle_guard() -> io::Result<Option<File>> {
     }
 }
 
+/// Hold the incoming vault before an install or rollback publishes its route.
+pub(crate) fn incoming_vault_guard(
+    vault: &Path,
+    outgoing: Option<&File>,
+) -> io::Result<Option<File>> {
+    let lock = second_lock(vault, outgoing)?;
+    refuse_pending()?;
+    Ok(lock)
+}
+
+fn second_lock(vault: &Path, outgoing: Option<&File>) -> io::Result<Option<File>> {
+    let incoming = match fs::symlink_metadata(vault) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if let Some(outgoing) = outgoing {
+        let outgoing = outgoing.metadata()?;
+        if (incoming.dev(), incoming.ino()) == (outgoing.dev(), outgoing.ino()) {
+            return Ok(None);
+        }
+    }
+    lock_directory(vault, true).map(Some)
+}
+
 fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -954,6 +979,30 @@ secrets = ["UNCHANGED"]
                 0
             );
         }
+    }
+
+    #[test]
+    fn transition_locks_both_vaults_without_relocking_the_same_inode() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let outgoing = lock_directory(old.path(), true).unwrap();
+        assert!(
+            incoming_vault_guard(old.path(), Some(&outgoing))
+                .unwrap()
+                .is_none()
+        );
+        // Both locks remain held across the route change.
+        let incoming = second_lock(new.path(), Some(&outgoing)).unwrap().unwrap();
+        assert_eq!(
+            lock_directory(old.path(), false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            lock_directory(new.path(), false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(incoming);
+        assert!(lock_directory(new.path(), false).is_ok());
     }
 
     #[test]

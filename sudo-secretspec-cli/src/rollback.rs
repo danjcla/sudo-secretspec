@@ -87,6 +87,10 @@ pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
     if layout.has_named_pools {
         return Err(RollbackError::Denied(crate::config::MANAGED_POOLS.into()));
     }
+    let _incoming_guard = crate::declarations::incoming_vault_guard(
+        &layout.vault_realpath,
+        _declaration_guard.as_ref(),
+    )?;
     for (prior, dest, mode) in pairs.iter().rev() {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
