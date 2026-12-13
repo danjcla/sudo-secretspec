@@ -49,7 +49,7 @@ fn require_root() -> Result<(), RollbackError> {
 /// turned into an arbitrary root-owned write. The snapshot is never executed.
 pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
     require_root()?;
-    let _declaration_guard = crate::declarations::boundary_guard(true, false)?;
+    let _declaration_guard = crate::declarations::lifecycle_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| RollbackError::Denied(e.to_string()))?;
     let snapshot = fs::canonicalize(snapshot)

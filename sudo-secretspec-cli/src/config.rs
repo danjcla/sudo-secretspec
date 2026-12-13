@@ -221,10 +221,14 @@ pub(crate) const MANAGED_POOLS: &str = "named pools are operator-managed; remove
 /// The imperative lifecycle only installs the single-pool layout. Do not
 /// discard a live registry or replace its shared broker with another version.
 pub(crate) fn require_single_pool_installation() -> Result<(), ConfigError> {
+    single_pool_vault().map(|_| ())
+}
+
+pub(crate) fn single_pool_vault() -> Result<Option<PathBuf>, ConfigError> {
     match read_registry(Path::new(platform::CONFIG_PATH)) {
         Ok((cfg, _)) if !cfg.pools.is_empty() => Err(ConfigError::Invalid(MANAGED_POOLS)),
-        Ok(_) => Ok(()),
-        Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok((cfg, _)) => Ok(Some(cfg.vault_realpath)),
+        Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }

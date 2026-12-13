@@ -206,7 +206,7 @@ fn require_root() -> Result<(), UninstallError> {
 /// Remove the boundary. Returns Ok(()) on success.
 pub fn run(req: UninstallRequest) -> Result<(), UninstallError> {
     require_root()?;
-    let _declaration_guard = crate::declarations::boundary_guard(true, false)?;
+    let _declaration_guard = crate::declarations::lifecycle_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| UninstallError::Denied(e.to_string()))?;
     let host = platform::host();

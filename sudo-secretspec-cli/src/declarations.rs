@@ -32,32 +32,49 @@ fn share_root() -> PathBuf {
     Path::new(platform::PREFIX).join("share")
 }
 
-/// Share the stable parent-directory lock between normal broker calls and
-/// lifecycle commands. The lock precedes the audit database's write lock.
-/// A fresh install or declarative layout need not have this directory.
-pub(crate) fn boundary_guard(exclusive: bool, recovering: bool) -> io::Result<Option<File>> {
+/// Use the private vault directory as the lock inode. Only root and the
+/// service account can open it. The inode survives atomic manifest replacement.
+pub(crate) fn boundary_guard(
+    vault: &Path,
+    exclusive: bool,
+    recovering: bool,
+) -> io::Result<Option<File>> {
     if platform::lifecycle_refusal_for(platform::host(), platform::BROKER_PATH, OPERATION).is_some()
     {
         return Ok(None);
     }
-    let dir = share_root();
-    let lock = match lock_directory(&dir, exclusive) {
-        Ok(lock) => lock,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    let lock = lock_directory(vault, exclusive)?;
     if !recovering {
-        match fs::symlink_metadata(dir.join("sudo-secretspec").join(JOURNAL)) {
-            Ok(_) => {
-                return Err(denied(
-                    "declaration amendment pending; run authenticated amend-declarations --recover",
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        refuse_pending()?;
     }
     Ok(Some(lock))
+}
+
+fn refuse_pending() -> io::Result<()> {
+    match fs::symlink_metadata(share_root().join("sudo-secretspec").join(JOURNAL)) {
+        Ok(_) => Err(denied(
+            "declaration amendment pending; run authenticated amend-declarations --recover",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Block replacement of an installed boundary while its vault is in use. On
+/// bootstrap there is no installed vault yet.
+pub(crate) fn lifecycle_guard() -> io::Result<Option<File>> {
+    let vault = config::single_pool_vault().map_err(io::Error::other)?;
+    refuse_pending()?;
+    match vault {
+        Some(vault) => match boundary_guard(&vault, true, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                refuse_pending()?;
+                Ok(None)
+            }
+            result => result,
+        },
+        None => Ok(None),
+    }
 }
 
 fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
@@ -518,12 +535,22 @@ pub fn run(reviewed: Option<&Path>, expected: Option<&str>, reason: &str) -> io:
         return Err(io::Error::other(message));
     }
     config::protect_shared_directory(&share_root()).map_err(io::Error::other)?;
-    let _guard = boundary_guard(true, reviewed.is_none())?
-        .ok_or_else(|| denied("installed declaration boundary is unavailable"))?;
     let client = Path::new(platform::client_path(host));
     let broker = Path::new(platform::BROKER_PATH);
     for path in [client, broker, Path::new(platform::CONFIG_PATH)] {
         config::protect_shared_path(path).map_err(io::Error::other)?;
+    }
+    let initial_vault = config::single_pool_vault()
+        .map_err(io::Error::other)?
+        .ok_or_else(|| denied("installed declaration boundary is unavailable"))?;
+    let _guard = boundary_guard(&initial_vault, true, reviewed.is_none())?
+        .ok_or_else(|| denied("installed declaration boundary is unavailable"))?;
+    if config::single_pool_vault()
+        .map_err(io::Error::other)?
+        .as_ref()
+        != Some(&initial_vault)
+    {
+        return Err(denied("installed declaration boundary changed"));
     }
     if std::env::current_exe()?.canonicalize()? != client.canonicalize()?
         || digest(&fs::read(client)?) != digest(&fs::read(broker)?)
@@ -532,7 +559,6 @@ pub fn run(reviewed: Option<&Path>, expected: Option<&str>, reason: &str) -> io:
             "amendment requires the matched installed client and broker",
         ));
     }
-    config::require_single_pool_installation().map_err(io::Error::other)?;
     let (cfg, uid) = config::installed_pool(None).map_err(io::Error::other)?;
     crate::broker::require_boundary(&cfg, uid).map_err(|_| denied("unsafe managed vault"))?;
     let share = share_root().join("sudo-secretspec");

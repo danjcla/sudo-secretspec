@@ -766,7 +766,9 @@ fn run(broker: &Broker) -> Result<(), i32> {
     match broker.operation.as_str() {
         "audit-verify" => run_audit_verify(&cfg, service_uid),
         op if SOURCE_OPS.contains(&op) => {
+            require_boundary(&cfg, service_uid)?;
             let _declaration_guard = crate::declarations::boundary_guard(
+                &cfg.vault_realpath,
                 matches!(op, "source-add" | "source-undeclare"),
                 false,
             )
@@ -774,7 +776,6 @@ fn run(broker: &Broker) -> Result<(), i32> {
                 eprintln!("broker: {e}");
                 2
             })?;
-            require_boundary(&cfg, service_uid)?;
             // The group the vault itself carries, not the one named in the
             // config: `audit::open_connection` already reassigns the ledger to
             // the vault's own gid, and rollback backups must land beside it

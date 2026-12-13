@@ -1494,7 +1494,7 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         return Err(InstallError::Denied(message));
     }
     require_root(host)?;
-    let _declaration_guard = crate::declarations::boundary_guard(true, false)?;
+    let _declaration_guard = crate::declarations::lifecycle_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| InstallError::Denied(e.to_string()))?;
     if host == platform::Host::Linux {
@@ -1724,9 +1724,9 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         }
     }
     prepare_install_dir(&share)?;
-    // On the first install there was no share directory to lock at entry.
+    // On the first install there was no vault directory to lock at entry.
     let _bootstrap_guard = if _declaration_guard.is_none() {
-        crate::declarations::boundary_guard(true, false)?
+        crate::declarations::boundary_guard(&vault_real, true, false)?
     } else {
         None
     };
