@@ -519,7 +519,7 @@ fn install_sudoers(
     ))
 }
 
-fn ensure_service_group(
+pub(crate) fn ensure_service_group(
     host: platform::Host,
     name: &str,
     create: bool,
@@ -1494,7 +1494,12 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         return Err(InstallError::Denied(message));
     }
     require_root(host)?;
-    let _declaration_guard = crate::declarations::lifecycle_guard()?;
+    let _installation_guard = if req.dry_run {
+        None
+    } else {
+        Some(crate::declarations::installation_lock()?)
+    };
+    let declaration_guard = crate::declarations::lifecycle_vault_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| InstallError::Denied(e.to_string()))?;
     if host == platform::Host::Linux {
@@ -1725,7 +1730,7 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
     }
     prepare_install_dir(&share)?;
     let _incoming_guard =
-        crate::declarations::incoming_vault_guard(&vault_real, _declaration_guard.as_ref())?;
+        crate::declarations::incoming_vault_guard(&vault_real, declaration_guard.as_ref())?;
 
     // Preserve the outgoing artifacts before anything is overwritten, so the
     // snapshot this install reports is actually restorable.

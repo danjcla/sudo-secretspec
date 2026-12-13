@@ -60,9 +60,46 @@ fn refuse_pending() -> io::Result<()> {
     }
 }
 
-/// Block replacement of an installed boundary while its vault is in use. On
-/// bootstrap there is no installed vault yet.
-pub(crate) fn lifecycle_guard() -> io::Result<Option<File>> {
+/// A stable root-only lock serializes lifecycle operations even before a
+/// vault or registry exists. Never unlink it during uninstall: a new lock
+/// inode could admit another lifecycle command while this inode is held.
+pub(crate) fn installation_lock() -> io::Result<File> {
+    let sudoers = Path::new(platform::SUDOERS_FILE);
+    let parent = sudoers
+        .ancestors()
+        .nth(2)
+        .expect("system policy has a parent");
+    config::protect_shared_directory(parent).map_err(io::Error::other)?;
+    let name = sudoers.file_name().expect("system policy has a name");
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(name);
+    lock_name.push(".lifecycle.lock");
+    lock_installation_file(&parent.join(lock_name), 0)
+}
+
+fn lock_installation_file(path: &Path, root_uid: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != root_uid
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+        || crate::drift::has_extended_acl(platform::host(), path)
+    {
+        return Err(denied("unsafe lifecycle lock file"));
+    }
+    lock_file(file, true)
+}
+
+/// Called with the installation lock held before replacing live artifacts.
+pub(crate) fn lifecycle_vault_guard() -> io::Result<Option<File>> {
     let vault = config::single_pool_vault().map_err(io::Error::other)?;
     refuse_pending()?;
     let lock = match vault.as_deref() {
@@ -119,6 +156,10 @@ fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
     if meta.mode() & 0o7777 != 0o700 {
         return Err(denied("vault lock requires a private mode-0700 directory"));
     }
+    lock_file(file, exclusive)
+}
+
+fn lock_file(file: File, exclusive: bool) -> io::Result<File> {
     let mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -435,7 +476,14 @@ fn audit_error(error: audit::AuditError) -> io::Error {
     io::Error::other(error)
 }
 
-fn recover(layout: &Layout, profile: &str) -> io::Result<()> {
+pub enum AmendmentOutcome {
+    Applied,
+    Kept,
+    RolledBack,
+    Discarded,
+}
+
+fn recover(layout: &Layout, profile: &str) -> io::Result<AmendmentOutcome> {
     let live = read_checked(&layout.journal, MAX_JOURNAL, Some(layout.journal_owner))?;
     let journal: Journal =
         serde_json::from_str(&live).map_err(|_| denied("invalid declaration recovery record"))?;
@@ -467,8 +515,11 @@ fn recover(layout: &Layout, profile: &str) -> io::Result<()> {
     let outcome =
         audit::last_operation_outcome(&layout.vault, layout.service.uid, transaction, OPERATION)
             .map_err(audit_error)?;
-    match outcome {
-        Some(Outcome::Success) => journal.write_state(layout, true)?,
+    let disposition = match outcome {
+        Some(Outcome::Success) => {
+            journal.write_state(layout, true)?;
+            AmendmentOutcome::Kept
+        }
         Some(Outcome::Attempt) => {
             journal.write_state(layout, false)?;
             let mut attempt =
@@ -478,15 +529,18 @@ fn recover(layout: &Layout, profile: &str) -> io::Result<()> {
             attempt.phase = Outcome::Failure;
             attempt.result_code = Some(1);
             audit::append_event(&layout.vault, attempt).map_err(audit_error)?;
+            AmendmentOutcome::RolledBack
         }
-        Some(Outcome::Failure) | None if !changed => {}
+        Some(Outcome::Failure) if !changed => AmendmentOutcome::RolledBack,
+        None if !changed => AmendmentOutcome::Discarded,
         _ => {
             return Err(denied(
                 "declaration recovery could not establish the recorded outcome",
             ));
         }
-    }
-    layout.remove_journal()
+    };
+    layout.remove_journal()?;
+    Ok(disposition)
 }
 
 fn apply(
@@ -577,7 +631,7 @@ fn is_sha256(hash: &str) -> bool {
 }
 
 /// Entry point for the authenticated public CLI only.
-pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
+pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<AmendmentOutcome> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(denied("declaration amendments require authenticated root"));
     }
@@ -585,6 +639,7 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
     if let Some(message) = platform::lifecycle_refusal_for(host, platform::BROKER_PATH, OPERATION) {
         return Err(io::Error::other(message));
     }
+    let _installation_guard = installation_lock()?;
     config::protect_shared_directory(&share_root()).map_err(io::Error::other)?;
     let client = Path::new(platform::client_path(host));
     let broker = Path::new(platform::BROKER_PATH);
@@ -619,7 +674,9 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
         ));
     }
     let integrity = share.join("MANIFEST.sha256");
-    let gid = fs::symlink_metadata(&cfg.vault)?.gid();
+    let runtime_gid = fs::symlink_metadata(cfg.vault_realpath.join("secretspec.toml"))?.gid();
+    let installed_gid = crate::install::ensure_service_group(host, &cfg.service_group, false)
+        .map_err(io::Error::other)?;
     let layout = Layout {
         vault: cfg.vault_realpath.clone(),
         template,
@@ -627,12 +684,12 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
         journal: share.join(JOURNAL),
         service: Ownership {
             uid,
-            gid,
+            gid: runtime_gid,
             mode: 0o600,
         },
         installed: Ownership {
             uid,
-            gid,
+            gid: installed_gid,
             mode: 0o444,
         },
         journal_owner: Ownership {
@@ -692,7 +749,8 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
                 return Err(denied("reviewed declaration digest changed"));
             }
             let actor = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
-            apply(&layout, &cfg.profile, runtime_sha, after, actor, reason)
+            apply(&layout, &cfg.profile, runtime_sha, after, actor, reason)?;
+            Ok(AmendmentOutcome::Applied)
         }
         None => recover(&layout, &cfg.profile),
     }
@@ -922,7 +980,11 @@ secrets = ["UNCHANGED"]
                 )
                 .unwrap();
             }
-            recover(&layout, "default").unwrap();
+            let outcome = recover(&layout, "default").unwrap();
+            assert!(matches!(
+                (committed, outcome),
+                (true, AmendmentOutcome::Kept) | (false, AmendmentOutcome::RolledBack)
+            ));
             let (manifest, integrity) = if committed {
                 (new.as_str(), after)
             } else {
@@ -971,7 +1033,10 @@ secrets = ["UNCHANGED"]
                 assert!(layout.journal.exists());
                 assert_eq!(fs::read(&layout.template).unwrap(), b"unrecorded bytes");
             } else {
-                recover(&layout, "default").unwrap();
+                assert!(matches!(
+                    recover(&layout, "default").unwrap(),
+                    AmendmentOutcome::Discarded
+                ));
                 assert!(!layout.journal.exists());
                 assert_eq!(fs::read_to_string(&layout.template).unwrap(), OLD);
             }
@@ -989,6 +1054,25 @@ secrets = ["UNCHANGED"]
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    #[test]
+    fn installation_lock_excludes_a_second_bootstrap_and_refuses_unsafe_metadata() {
+        let dir = private_test_directory();
+        let path = dir.path().join("lifecycle.lock");
+        let uid = fs::metadata(dir.path()).unwrap().uid();
+        let first = lock_installation_file(&path, uid).unwrap();
+        assert_eq!(
+            lock_installation_file(&path, uid).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(first);
+        assert!(lock_installation_file(&path, uid).is_ok());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(lock_installation_file(&path, uid).is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("absent", &path).unwrap();
+        assert!(lock_installation_file(&path, uid).is_err());
     }
 
     #[test]

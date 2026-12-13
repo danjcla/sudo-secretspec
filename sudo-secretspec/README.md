@@ -209,8 +209,10 @@ comparison copy, and installed comparison digest must agree before the
 change. After success, verify the bytes with `template-check --reason "<why>"`.
 If interrupted, the broker holds credential operations while a recovery
 record remains. Run `sudo-secretspec amend-declarations --recover --reason
-"<why>"` to reconcile the files with the durable audit outcome. Keep the
-tracked declaration source in sync for later installs.
+"<why>"` to reconcile the files with the durable audit outcome. Recovery
+reports whether it kept the amendment, restored the previous declarations,
+or cleared a journal written before changes. Keep the tracked declaration
+source in sync for later installs.
 
 ## What gets installed
 

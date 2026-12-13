@@ -458,11 +458,20 @@ fn main() {
                         .expect("required by clap"),
                 })
             };
-            if let Err(e) = sudo_secretspec_cli::declarations::run(amendment, &reason) {
-                eprintln!("sudo-secretspec: declaration amendment: {e}");
-                std::process::exit(2);
-            }
-            println!("Declaration amendment complete; run template-check to verify exact bytes.");
+            use sudo_secretspec_cli::declarations::AmendmentOutcome;
+            let message = match sudo_secretspec_cli::declarations::run(amendment, &reason) {
+                Ok(AmendmentOutcome::Applied) => "Declaration amendment applied.",
+                Ok(AmendmentOutcome::Kept) => "Recovery kept the committed declaration amendment.",
+                Ok(AmendmentOutcome::RolledBack) => "Recovery restored the previous declarations.",
+                Ok(AmendmentOutcome::Discarded) => {
+                    "Recovery cleared a journal created before changes."
+                }
+                Err(e) => {
+                    eprintln!("sudo-secretspec: declaration amendment: {e}");
+                    std::process::exit(2);
+                }
+            };
+            println!("{message} Run template-check to verify exact bytes.");
         }
         Cmd::Install {
             declarations,
