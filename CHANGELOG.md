@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explicit deletions in a complete checkpoint.
 - Commit replicated values, SQLite history, the stream position and the
   pending audit receipt together.
+- Add a directory mailbox for transporting sealed envelopes with idempotent
+  retries and position conflict detection.
 
 - On an installer-managed single vault, `sudo-secretspec amend-declarations`
   (0.21.1-sudo.16+) applies a reviewed declaration document against the current runtime digest.

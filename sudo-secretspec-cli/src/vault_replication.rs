@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 pub mod enrollment;
 pub mod payload;
+pub mod relay;
 pub mod storage;
 
 // Version tags domain-separate our Ed25519 signatures from other uses.
