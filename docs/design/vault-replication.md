@@ -12,10 +12,11 @@ slots. The first multi-writer milestone adds independent writing and explicit
 resolution. This ordering lets the project qualify durable local commits
 before two hosts can independently create conflicting updates.
 
-The library implements signed enrollment documents, envelope encryption and
-contiguous stream verification. Host provisioning, local transactions and
-relay integration are separate implementation steps before an operator can
-enable replication.
+The library implements signed enrollment, authenticated envelopes, bounded
+checkpoints and SQLite application with a pending audit receipt. Host
+provisioning, the broker's audit and recovery entry points, and relay
+integration are separate implementation steps before an operator can enable
+replication.
 
 ## Trust boundary
 

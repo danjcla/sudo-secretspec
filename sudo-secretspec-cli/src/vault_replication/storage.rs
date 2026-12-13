@@ -1,0 +1,393 @@
+//! Durable application of a verified batch in a local SQLite vault.
+//!
+//! The broker supplies a protected, history-enabled provider connection,
+//! locally authorized slot mappings and an audited request. It must reconcile
+//! the resulting receipt before exposing the new state.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+use age::x25519::Identity;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use secretspec::sqlite_history::{capture_history, write_live_value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::Cursor;
+use super::enrollment::VerifiedEnrollment;
+use super::payload::{BatchError, BatchKind, OpenedBatch};
+
+const STATE_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS replica_position (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    enrollment BLOB NOT NULL CHECK (length(enrollment) = 32),
+    layout BLOB NOT NULL CHECK (length(layout) = 32),
+    sequence BLOB NOT NULL CHECK (length(sequence) = 8),
+    commitment BLOB NOT NULL CHECK (length(commitment) = 32),
+    audit_id BLOB NOT NULL CHECK (length(audit_id) = 16),
+    pending INTEGER NOT NULL CHECK (pending IN (0, 1))
+) STRICT;";
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error(transparent)]
+    Batch(#[from] BatchError),
+    #[error("replication requires a protected SQLite connection with durable settings")]
+    Connection,
+    #[error("installed credential slots do not match replica enrollment")]
+    Layout,
+    #[error("replication bootstrap requires a complete checkpoint and empty enrolled slots")]
+    Bootstrap,
+    #[error("replication is waiting for audit reconciliation")]
+    PendingAudit,
+    #[error("replication storage operation failed")]
+    Store,
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Store
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApplyOutcome {
+    Replay,
+    AwaitingAudit,
+}
+
+pub struct LocalReplica<'a> {
+    enrollment: &'a VerifiedEnrollment,
+    items: BTreeMap<Uuid, String>,
+    layout_digest: [u8; 32],
+}
+
+struct Position {
+    cursor: Cursor,
+    audit: Uuid,
+    pending: bool,
+}
+
+impl<'a> LocalReplica<'a> {
+    /// `items` maps the enrolled slots to distinct, locally resolved SQLite
+    /// provider addresses. Remote packets never contain SQLite item names.
+    pub fn new(
+        enrollment: &'a VerifiedEnrollment,
+        items: BTreeMap<Uuid, String>,
+    ) -> Result<Self, StorageError> {
+        if items.len() != enrollment.slots().len()
+            || enrollment
+                .slots()
+                .iter()
+                .any(|slot| !items.contains_key(slot))
+            || items.values().any(String::is_empty)
+            || items.values().collect::<HashSet<_>>().len() != items.len()
+        {
+            return Err(StorageError::Layout);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"sudo-secretspec replica SQLite layout v1\0");
+        for (slot, item) in &items {
+            hash.update(slot.as_bytes());
+            hash.update((item.len() as u64).to_be_bytes());
+            hash.update(item.as_bytes());
+        }
+        Ok(Self {
+            enrollment,
+            items,
+            layout_digest: hash.finalize().into(),
+        })
+    }
+
+    /// Apply a complete input buffer after the caller records its audit attempt.
+    /// A successful new write is durable but cannot be acknowledged until the
+    /// caller reconciles the audit ledger and clears the pending receipt.
+    pub fn apply(
+        &self,
+        db: &mut Connection,
+        envelope: &[u8],
+        identity: &Identity,
+        audit: Uuid,
+    ) -> Result<ApplyOutcome, StorageError> {
+        require_connection(db)?;
+        let path = db
+            .path()
+            .map(PathBuf::from)
+            .ok_or(StorageError::Connection)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(STATE_TABLE)?;
+        let previous = self.position(&tx)?;
+        if previous.as_ref().is_some_and(|position| position.pending) {
+            return Err(StorageError::PendingAudit);
+        }
+        let cursor = previous
+            .as_ref()
+            .map_or(Cursor::default(), |position| position.cursor);
+        let OpenedBatch::Next { batch, next } =
+            self.enrollment.open_batch(cursor, envelope, identity)?
+        else {
+            return Ok(ApplyOutcome::Replay);
+        };
+
+        if previous.is_none() {
+            if batch.kind != BatchKind::Checkpoint {
+                return Err(StorageError::Bootstrap);
+            }
+            for item in self.items.values() {
+                let occupied: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM secrets WHERE item = ?1)",
+                    [item],
+                    |row| row.get(0),
+                )?;
+                if occupied {
+                    return Err(StorageError::Bootstrap);
+                }
+            }
+        }
+
+        for change in batch.changes {
+            let item = self.items.get(&change.slot).ok_or(StorageError::Layout)?;
+            if let Some(value) = change.value {
+                write_live_value(&tx, &path, item, &value).map_err(|_| StorageError::Store)?;
+            } else {
+                tx.execute("DELETE FROM secrets WHERE item = ?1", [item])?;
+            }
+        }
+        capture_history(&tx, "replica-apply").map_err(|_| StorageError::Store)?;
+        tx.execute(
+            "INSERT INTO replica_position
+                (singleton, enrollment, layout, sequence, commitment, audit_id, pending)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(singleton) DO UPDATE SET
+                sequence = excluded.sequence, commitment = excluded.commitment,
+                audit_id = excluded.audit_id, pending = 1",
+            params![
+                self.enrollment.digest().as_slice(),
+                self.layout_digest.as_slice(),
+                next.sequence.to_be_bytes().as_slice(),
+                next.commitment.as_slice(),
+                audit.as_bytes().as_slice(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(ApplyOutcome::AwaitingAudit)
+    }
+
+    /// Recover the local attempt identifier after an ambiguous reply.
+    pub fn pending_audit(&self, db: &Connection) -> Result<Option<Uuid>, StorageError> {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'replica_position' AND type = 'table')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        Ok(self
+            .position(db)?
+            .filter(|position| position.pending)
+            .map(|position| position.audit))
+    }
+
+    /// Clear only the receipt whose terminal event the broker has verified.
+    pub fn confirm_audit(&self, db: &Connection, audit: Uuid) -> Result<(), StorageError> {
+        require_connection(db)?;
+        if db.execute(
+            "UPDATE replica_position SET pending = 0
+             WHERE singleton = 1 AND enrollment = ?1 AND layout = ?2 AND audit_id = ?3",
+            params![
+                self.enrollment.digest().as_slice(),
+                self.layout_digest.as_slice(),
+                audit.as_bytes().as_slice(),
+            ],
+        )? != 1
+        {
+            return Err(StorageError::PendingAudit);
+        }
+        Ok(())
+    }
+
+    fn position(&self, db: &Connection) -> Result<Option<Position>, StorageError> {
+        db.query_row(
+            "SELECT enrollment, layout, sequence, commitment, audit_id, pending
+             FROM replica_position WHERE singleton = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(
+            |(enrollment, layout, sequence, commitment, audit_id, pending)| {
+                if enrollment != self.enrollment.digest() || layout != self.layout_digest {
+                    return Err(StorageError::Layout);
+                }
+                Ok(Position {
+                    cursor: Cursor {
+                        sequence: u64::from_be_bytes(
+                            sequence.try_into().map_err(|_| StorageError::Store)?,
+                        ),
+                        commitment: commitment.try_into().map_err(|_| StorageError::Store)?,
+                    },
+                    audit: Uuid::from_slice(&audit_id).map_err(|_| StorageError::Store)?,
+                    pending,
+                })
+            },
+        )
+        .transpose()
+    }
+}
+
+fn require_connection(db: &Connection) -> Result<(), StorageError> {
+    let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    let synchronous: i64 = db.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    let secure_delete: i64 = db.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
+    let foreign_keys: bool = db.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    let trusted_schema: bool = db.pragma_query_value(None, "trusted_schema", |row| row.get(0))?;
+    if journal != "delete"
+        || synchronous < 2
+        || secure_delete != 1
+        || !foreign_keys
+        || trusted_schema
+    {
+        return Err(StorageError::Connection);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::enrollment::Enrollment;
+    use super::super::payload::{Batch, Change};
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use secretspec::{SecretBytes, Secrets, Spec};
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn batch_history_cursor_and_audit_receipt_commit_or_roll_back_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.db");
+        let manifest = Spec::from_toml(
+            "[project]\nname = \"fixture\"\nrevision = \"1.0\"\n\
+             [profiles.default]\n\
+             UNRELATED = { description = \"fixture placeholder\", required = false }\n",
+        )
+        .unwrap();
+        let mut secrets = Secrets::from_spec(manifest)
+            .unwrap()
+            .with_reason("synthetic replica test");
+        secrets.set_provider(format!("sqlite://{}?history=true", path.display()));
+        secrets.set_profile("default");
+        secrets
+            .set(
+                "UNRELATED",
+                SecretBytes::from_slice(b"synthetic placeholder"),
+            )
+            .unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
+            .unwrap();
+        let original_history: i64 = db
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let writer = SigningKey::from_bytes(&[2; 32]);
+        let identity = Identity::generate();
+        let group = Uuid::new_v4();
+        let slot = Uuid::new_v4();
+        let document = Enrollment {
+            group,
+            epoch: NonZeroU64::MIN,
+            previous: [0; 32],
+            writer: writer.verifying_key().to_bytes(),
+            recipients: vec![identity.to_public().to_string()],
+            slots: vec![slot],
+        }
+        .sign(&root)
+        .unwrap();
+        let enrollment = VerifiedEnrollment::from_pin(
+            &document,
+            root.verifying_key(),
+            group,
+            Sha256::digest(&document).into(),
+        )
+        .unwrap();
+        let item = "fixture/default/ALPHA";
+        let replica =
+            LocalReplica::new(&enrollment, BTreeMap::from([(slot, item.into())])).unwrap();
+        let value = SecretBytes::from_slice(b"synthetic replica value\0");
+        let batch = Batch {
+            kind: BatchKind::Checkpoint,
+            changes: vec![Change {
+                slot,
+                value: Some(value.clone()),
+            }],
+        };
+        let sealed = enrollment
+            .seal_batch(Cursor::default(), &batch, &writer)
+            .unwrap();
+        let transaction = Uuid::new_v4();
+
+        db.execute_batch(
+            "CREATE TRIGGER stop_capture BEFORE INSERT ON entries
+             BEGIN SELECT RAISE(ABORT, 'fixture capture failure'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            replica.apply(&mut db, &sealed.bytes, &identity, transaction),
+            Err(StorageError::Store)
+        ));
+        assert_eq!(replica.pending_audit(&db).unwrap(), None);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM secrets WHERE item = ?1",
+                [item],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        db.execute_batch("DROP TRIGGER stop_capture").unwrap();
+
+        assert_eq!(
+            replica
+                .apply(&mut db, &sealed.bytes, &identity, transaction)
+                .unwrap(),
+            ApplyOutcome::AwaitingAudit
+        );
+        assert_eq!(replica.pending_audit(&db).unwrap(), Some(transaction));
+        assert!(matches!(
+            replica.apply(&mut db, &sealed.bytes, &identity, Uuid::new_v4()),
+            Err(StorageError::PendingAudit)
+        ));
+        assert!(replica.confirm_audit(&db, Uuid::new_v4()).is_err());
+        replica.confirm_audit(&db, transaction).unwrap();
+        assert_eq!(
+            replica
+                .apply(&mut db, &sealed.bytes, &identity, transaction)
+                .unwrap(),
+            ApplyOutcome::Replay
+        );
+        let stored: Vec<u8> = db
+            .query_row("SELECT value FROM secrets WHERE item = ?1", [item], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(SecretBytes::from_vec(stored), value);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM entries", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            original_history + 1
+        );
+    }
+}
