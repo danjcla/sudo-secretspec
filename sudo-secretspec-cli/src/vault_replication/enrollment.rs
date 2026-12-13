@@ -137,6 +137,10 @@ impl VerifiedEnrollment {
         &self.slots
     }
 
+    pub(super) fn is_writer(&self, signer: &SigningKey) -> bool {
+        signer.verifying_key() == self.stream.writer
+    }
+
     pub(super) fn seal(
         &self,
         cursor: Cursor,
