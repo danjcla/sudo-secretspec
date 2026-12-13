@@ -2949,13 +2949,19 @@ mod tests {
             let policy = sudoers_text_for_host(host, "existing-operator", "service")
                 .unwrap()
                 .replace(VERSION, old_release);
-            let operator_of =
-                |policy| recorded_upgrade_operator(host, policy, "service", &broker, old_release);
-            assert_eq!(operator_of(&policy).unwrap(), "existing-operator");
+            assert_eq!(
+                recorded_upgrade_operator(host, &policy, "service", &broker, old_release).unwrap(),
+                "existing-operator",
+            );
             let extra_rule =
                 format!("other-operator ALL = (service) NOPASSWD: {broker} __broker source-get *");
-            assert!(operator_of(&format!("{policy}\n{extra_rule}\n")).is_err());
-            assert!(operator_of("").is_err());
+            let modified = format!("{policy}\n{extra_rule}\n");
+            for bad_policy in [modified.as_str(), ""] {
+                assert!(
+                    recorded_upgrade_operator(host, bad_policy, "service", &broker, old_release)
+                        .is_err()
+                );
+            }
         }
     }
 
