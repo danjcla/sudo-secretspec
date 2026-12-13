@@ -406,6 +406,10 @@ fn recover(layout: &Layout, profile: &str) -> io::Result<()> {
     for (path, owner) in layout.files() {
         clear_stage(&path, owner)?;
     }
+    // A crash in SQLite can leave a hot rollback journal. Open the audit
+    // database through its protected read-write verifier to let SQLite replay
+    // it before the read-only transaction lookup.
+    audit::verify(&layout.vault, Some(layout.service.uid)).map_err(audit_error)?;
     let outcome =
         audit::last_operation_outcome(&layout.vault, layout.service.uid, transaction, OPERATION)
             .map_err(audit_error)?;
@@ -856,6 +860,49 @@ secrets = ["UNCHANGED"]
                     .unwrap()
                     .count,
                 2
+            );
+        }
+    }
+
+    #[test]
+    fn discards_a_pre_attempt_journal_but_refuses_unexplained_drift() {
+        for drifted in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let layout = layout(tmp.path());
+            let new = revised();
+            let old_pins = pins(&layout);
+            let new_pins = update_integrity(&old_pins, &layout.template, OLD, &new).unwrap();
+            let journal = Journal {
+                transaction: Uuid::new_v4().to_string(),
+                vault: layout.vault.clone(),
+                profile: "default".into(),
+                before: OLD.into(),
+                after: new,
+                pins_before: old_pins,
+                pins_after: new_pins,
+            };
+            atomic_write(
+                &layout.journal,
+                &serde_json::to_vec(&journal).unwrap(),
+                layout.journal_owner,
+            )
+            .unwrap();
+            if drifted {
+                atomic_write(&layout.template, b"unrecorded bytes", layout.installed).unwrap();
+                assert!(recover(&layout, "default").is_err());
+                assert!(layout.journal.exists());
+                assert_eq!(fs::read(&layout.template).unwrap(), b"unrecorded bytes");
+            } else {
+                recover(&layout, "default").unwrap();
+                assert!(!layout.journal.exists());
+                assert_eq!(fs::read_to_string(&layout.template).unwrap(), OLD);
+            }
+            assert_eq!(fs::read_to_string(layout.runtime()).unwrap(), OLD);
+            assert_eq!(
+                audit::verify(&layout.vault, Some(layout.service.uid))
+                    .unwrap()
+                    .count,
+                0
             );
         }
     }
