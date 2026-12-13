@@ -15,4 +15,5 @@ jobs:
         with:
           ref: ce2017e41adf0ecab2fe23bd46374babbc679bab
           persist-credentials: false
-      - run: cargo test -p secretspec --locked --no-default-features --lib spec_amendment::tests
+      - run: cargo check -p secretspec --locked --no-default-features --lib
+      - run: cargo test -p secretspec --locked --no-default-features --features cli --lib spec_amendment::tests
