@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use super::Cursor;
 use super::enrollment::VerifiedEnrollment;
-use super::payload::{Batch, BatchError, BatchKind, Change, OpenedBatch};
+use super::payload::{
+    BATCH_HEADER_LEN, Batch, BatchError, BatchKind, Change, OpenedBatch, encoded_size_with,
+};
 
 const STATE_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS replica_position (
@@ -244,12 +246,34 @@ impl<'a> LocalReplica<'a> {
         }
         let cursor = previous.map_or(Cursor::default(), |position| position.cursor);
         let mut changes = Vec::with_capacity(self.items.len());
+        let mut size = BATCH_HEADER_LEN;
         for (&slot, item) in &self.items {
-            let value = tx
-                .query_row("SELECT value FROM secrets WHERE item = ?1", [item], |row| {
-                    Ok(SecretBytes::from_slice(row.get_ref(0)?.as_bytes()?))
-                })
+            // Ask SQLite for the byte length before copying plaintext. Legacy
+            // TEXT needs a BLOB projection to count bytes, including NULs.
+            let byte_length: Option<i64> = tx
+                .query_row(
+                    "SELECT CASE typeof(value)
+                    WHEN 'blob' THEN length(value)
+                    ELSE length(CAST(value AS BLOB))
+                 END FROM secrets WHERE item = ?1",
+                    [item],
+                    |row| row.get(0),
+                )
                 .optional()?;
+            let length = byte_length
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| BatchError::Oversize)?;
+            size = encoded_size_with(size, length)?;
+            let value = if length.is_some() {
+                Some(
+                    tx.query_row("SELECT value FROM secrets WHERE item = ?1", [item], |row| {
+                        Ok(SecretBytes::from_slice(row.get_ref(0)?.as_bytes()?))
+                    })?,
+                )
+            } else {
+                None
+            };
             changes.push(Change { slot, value });
         }
         let batch = Batch {
@@ -600,5 +624,25 @@ mod tests {
                 .unwrap();
             assert_eq!(stored, expected);
         }
+    }
+
+    #[test]
+    fn capture_refuses_an_oversized_slot_without_creating_an_outbox_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut db) = fixture_database(&dir.path().join("large-fixture.db"));
+        let (enrollment, slot, writer, _) = fixture_enrollment();
+        let item = "fixture/default/ALPHA";
+        db.execute(
+            "INSERT INTO secrets (item, value) VALUES (?1, zeroblob(?2))",
+            params![item, super::super::MAX_PAYLOAD as i64 + 1],
+        )
+        .unwrap();
+        let replica =
+            LocalReplica::new(&enrollment, BTreeMap::from([(slot, item.into())])).unwrap();
+        assert!(matches!(
+            replica.capture_checkpoint(&mut db, &writer, Uuid::new_v4()),
+            Err(StorageError::Batch(BatchError::Oversize))
+        ));
+        assert_eq!(replica.pending_capture_audit(&db).unwrap(), None);
     }
 }
