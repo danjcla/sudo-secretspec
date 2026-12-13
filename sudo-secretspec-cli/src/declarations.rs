@@ -50,6 +50,16 @@ pub(crate) fn boundary_guard(
     Ok(Some(lock))
 }
 
+/// Broker operations use the same lock inode on every supported layout.
+/// Declarative installations do not support an amendment journal.
+pub(crate) fn broker_vault_guard(vault: &Path, exclusive: bool) -> io::Result<File> {
+    let lock = lock_directory(vault, exclusive)?;
+    if platform::lifecycle_refusal(OPERATION).is_none() {
+        refuse_pending()?;
+    }
+    Ok(lock)
+}
+
 fn refuse_pending() -> io::Result<()> {
     match fs::symlink_metadata(share_root().join("sudo-secretspec").join(JOURNAL)) {
         Ok(_) => Err(denied(
@@ -176,7 +186,7 @@ fn lock_file(file: File, exclusive: bool) -> io::Result<File> {
             io::ErrorKind::WouldBlock => {
                 return Err(io::Error::new(
                     e.kind(),
-                    "managed declaration boundary busy; retry after the current operation",
+                    "managed vault busy; retry after the current operation",
                 ));
             }
             _ => return Err(e),

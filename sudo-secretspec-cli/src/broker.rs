@@ -767,34 +767,31 @@ fn run(broker: &Broker) -> Result<(), i32> {
         "audit-verify" => run_audit_verify(&cfg, service_uid),
         op if SOURCE_OPS.contains(&op) => {
             require_boundary(&cfg, service_uid)?;
-            let declaration_guard = crate::declarations::boundary_guard(
-                &cfg.vault_realpath,
-                matches!(op, "source-add" | "source-undeclare"),
-                false,
-            )
-            .map_err(|e| {
-                eprintln!("broker: {e}");
-                2
-            })?;
-            let cfg = if declaration_guard.is_some() {
-                let (current, current_uid) = crate::config::installed_pool(broker.pool.as_deref())
-                    .map_err(|e| {
+            // A mutation can replace the whole database on rollback. Keep
+            // every other reader and writer out until that outcome is settled.
+            let mutating = mutates_vault(op);
+            let _vault_guard =
+                crate::declarations::broker_vault_guard(&cfg.vault_realpath, mutating).map_err(
+                    |e| {
                         eprintln!("broker: {e}");
                         2
-                    })?;
-                if current.vault != cfg.vault
-                    || current.vault_realpath != cfg.vault_realpath
-                    || current_uid != service_uid
-                {
-                    eprintln!(
-                        "broker: installed vault route changed; retry with the current configuration"
-                    );
-                    return Err(2);
-                }
-                current
-            } else {
-                cfg
-            };
+                    },
+                )?;
+            let (current, current_uid) = crate::config::installed_pool(broker.pool.as_deref())
+                .map_err(|e| {
+                    eprintln!("broker: {e}");
+                    2
+                })?;
+            if current.vault != cfg.vault
+                || current.vault_realpath != cfg.vault_realpath
+                || current_uid != service_uid
+            {
+                eprintln!(
+                    "broker: installed vault route changed; retry with the current configuration"
+                );
+                return Err(2);
+            }
+            let cfg = current;
             // The group the vault itself carries, not the one named in the
             // config: `audit::open_connection` already reassigns the ledger to
             // the vault's own gid, and rollback backups must land beside it
@@ -894,7 +891,7 @@ fn run(broker: &Broker) -> Result<(), i32> {
             // remember.
             let mut machine_reply = None;
             let outcome = (|| -> Result<(u8, bool, Vec<String>), i32> {
-                let mutation = if mutates_vault(&broker.operation) {
+                let mutation = if mutating {
                     Some(Mutation::begin(
                         &cfg,
                         transaction,

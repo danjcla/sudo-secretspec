@@ -241,6 +241,31 @@ jobs:
           version=${version#sudo-secretspec }
           grep -Fx "client_version=$version broker_version=$version" "$RUNNER_TEMP/install.log"
           printf '%s' synthetic-value | "$client" set TEST_TOKEN --reason "lifecycle test"
+          sudo "$RUNNER_TEMP/venv/bin/python" - "$client" "$USER" "$prefix/sudo-secretspec" <<'PY'
+          import fcntl
+          import os
+          import subprocess
+          import sys
+
+          client, operator, vault = sys.argv[1:]
+          command = ["/usr/bin/sudo", "-n", "-u", operator, client]
+          before = subprocess.check_output(command + ["audit-verify"], timeout=15)
+          fd = os.open(vault, os.O_DIRECTORY)
+          try:
+              for mode, verb in [(fcntl.LOCK_SH, "delete"), (fcntl.LOCK_EX, "get")]:
+                  fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                  result = subprocess.run(
+                      command + [verb, "TEST_TOKEN", "--reason", "vault lock test"],
+                      stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+                  )
+                  assert result.returncode == 2, (verb, result.returncode, result.stderr)
+                  assert b"managed vault busy" in result.stderr, result.stderr
+                  assert not result.stdout, verb
+                  fcntl.flock(fd, fcntl.LOCK_UN)
+          finally:
+              os.close(fd)
+          assert subprocess.check_output(command + ["audit-verify"], timeout=15) == before
+          PY
           test "$("$client" get TEST_TOKEN --reason "lifecycle test")" = synthetic-value
           "$client" template-check --reason "lifecycle test"
           "$client" audit-verify
