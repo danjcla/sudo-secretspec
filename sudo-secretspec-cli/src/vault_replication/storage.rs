@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use age::x25519::Identity;
 use ed25519_dalek::SigningKey;
@@ -16,6 +16,8 @@ use secretspec::sqlite_history::{capture_history, write_live_value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+use crate::audit::verify_successful_operation;
 
 use super::Cursor;
 use super::enrollment::VerifiedEnrollment;
@@ -33,6 +35,9 @@ CREATE TABLE IF NOT EXISTS replica_position (
     audit_id BLOB NOT NULL CHECK (length(audit_id) = 16),
     pending INTEGER NOT NULL CHECK (pending IN (0, 1))
 ) STRICT;";
+
+pub const IMPORT_OPERATION: &str = "replica-import";
+pub const CAPTURE_OPERATION: &str = "replica-capture";
 
 const OUTBOX_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS replica_outbox (
@@ -206,9 +211,17 @@ impl<'a> LocalReplica<'a> {
             .map(|position| position.audit))
     }
 
-    /// Clear only the receipt whose terminal event the broker has verified.
-    pub fn confirm_audit(&self, db: &Connection, audit: Uuid) -> Result<(), StorageError> {
+    /// Clear the receipt after verifying success in the installed audit ledger.
+    pub fn confirm_audit(
+        &self,
+        db: &Connection,
+        audit_directory: &Path,
+        audit_uid: u32,
+        audit: Uuid,
+    ) -> Result<(), StorageError> {
         require_connection(db)?;
+        verify_successful_operation(audit_directory, audit_uid, audit, IMPORT_OPERATION)
+            .map_err(|_| StorageError::PendingAudit)?;
         if db.execute(
             "UPDATE replica_position SET pending = 0
              WHERE singleton = 1 AND enrollment = ?1 AND layout = ?2 AND audit_id = ?3",
@@ -305,8 +318,16 @@ impl<'a> LocalReplica<'a> {
 
     /// Release one checkpoint for transport after the broker verifies its
     /// matching terminal audit event.
-    pub fn confirm_capture(&self, db: &Connection, audit: Uuid) -> Result<(), StorageError> {
+    pub fn confirm_capture(
+        &self,
+        db: &Connection,
+        audit_directory: &Path,
+        audit_uid: u32,
+        audit: Uuid,
+    ) -> Result<(), StorageError> {
         require_connection(db)?;
+        verify_successful_operation(audit_directory, audit_uid, audit, CAPTURE_OPERATION)
+            .map_err(|_| StorageError::PendingAudit)?;
         if db.execute(
             "UPDATE replica_outbox SET pending = 0
              WHERE enrollment = ?1 AND layout = ?2 AND audit_id = ?3",
@@ -428,10 +449,13 @@ fn require_connection(db: &Connection) -> Result<(), StorageError> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::super::enrollment::Enrollment;
     use super::super::payload::{Batch, Change};
     use super::super::relay::{DirectoryRelay, Published};
     use super::*;
+    use crate::audit::{AppendEventRequest, ClientFamily, Outcome, append_event};
     use ed25519_dalek::SigningKey;
     use secretspec::{Secrets, Spec};
     use std::num::NonZeroU64;
@@ -485,6 +509,31 @@ mod tests {
         )
         .unwrap();
         (enrollment, slot, writer, identity)
+    }
+
+    fn audit_event(directory: &Path, operation: &str, transaction: Uuid, phase: Outcome) -> u32 {
+        let uid = directory.metadata().unwrap().uid();
+        append_event(
+            directory,
+            &AppendEventRequest {
+                operation: operation.into(),
+                phase,
+                transaction,
+                actor: "fixture".into(),
+                client: ClientFamily::Unknown,
+                reason_sha256: Some("a".repeat(64)),
+                command_basename: None,
+                names: Vec::new(),
+                result_code: match phase {
+                    Outcome::Attempt => None,
+                    Outcome::Success => Some(0),
+                    _ => Some(1),
+                },
+                expected_uid: Some(uid),
+            },
+        )
+        .unwrap();
+        uid
     }
 
     #[test]
@@ -545,8 +594,20 @@ mod tests {
             replica.apply(&mut db, &sealed.bytes, &identity, Uuid::new_v4()),
             Err(StorageError::PendingAudit)
         ));
-        assert!(replica.confirm_audit(&db, Uuid::new_v4()).is_err());
-        replica.confirm_audit(&db, transaction).unwrap();
+        let uid = audit_event(dir.path(), IMPORT_OPERATION, transaction, Outcome::Attempt);
+        assert!(matches!(
+            replica.confirm_audit(&db, dir.path(), uid, transaction),
+            Err(StorageError::PendingAudit)
+        ));
+        audit_event(dir.path(), IMPORT_OPERATION, transaction, Outcome::Success);
+        assert!(
+            replica
+                .confirm_audit(&db, dir.path(), uid, Uuid::new_v4())
+                .is_err()
+        );
+        replica
+            .confirm_audit(&db, dir.path(), uid, transaction)
+            .unwrap();
         assert_eq!(
             replica
                 .apply(&mut db, &sealed.bytes, &identity, transaction)
@@ -570,6 +631,8 @@ mod tests {
     #[test]
     fn confirmed_writer_checkpoints_reach_a_separate_replica_through_the_relay() {
         let dir = tempfile::tempdir().unwrap();
+        let writer_ledger = tempfile::tempdir().unwrap();
+        let follower_ledger = tempfile::tempdir().unwrap();
         let (mut secrets, mut writer_db) = fixture_database(&dir.path().join("writer.db"));
         let (_, mut follower_db) = fixture_database(&dir.path().join("follower.db"));
         let (enrollment, slot, writer, follower) = fixture_enrollment();
@@ -587,6 +650,12 @@ mod tests {
                 secrets.delete("ALPHA").unwrap();
             }
             let writer_audit = Uuid::new_v4();
+            let writer_uid = audit_event(
+                writer_ledger.path(),
+                CAPTURE_OPERATION,
+                writer_audit,
+                Outcome::Attempt,
+            );
             let sequence = replica
                 .capture_checkpoint(&mut writer_db, &writer, writer_audit)
                 .unwrap();
@@ -599,20 +668,51 @@ mod tests {
                 replica.capture_checkpoint(&mut writer_db, &writer, Uuid::new_v4()),
                 Err(StorageError::PendingAudit)
             ));
-            replica.confirm_capture(&writer_db, writer_audit).unwrap();
+            assert!(matches!(
+                replica.confirm_capture(&writer_db, writer_ledger.path(), writer_uid, writer_audit),
+                Err(StorageError::PendingAudit)
+            ));
+            audit_event(
+                writer_ledger.path(),
+                CAPTURE_OPERATION,
+                writer_audit,
+                Outcome::Success,
+            );
+            replica
+                .confirm_capture(&writer_db, writer_ledger.path(), writer_uid, writer_audit)
+                .unwrap();
 
             let bytes = replica.outbound(&writer_db, sequence).unwrap().unwrap();
             let position = NonZeroU64::new(sequence).unwrap();
             assert_eq!(relay.publish(position, &bytes).unwrap(), Published::Added);
             let incoming = relay.fetch(position).unwrap().unwrap();
             let import_audit = Uuid::new_v4();
+            let follower_uid = audit_event(
+                follower_ledger.path(),
+                IMPORT_OPERATION,
+                import_audit,
+                Outcome::Attempt,
+            );
             assert_eq!(
                 replica
                     .apply(&mut follower_db, &incoming, &follower, import_audit)
                     .unwrap(),
                 ApplyOutcome::AwaitingAudit
             );
-            replica.confirm_audit(&follower_db, import_audit).unwrap();
+            audit_event(
+                follower_ledger.path(),
+                IMPORT_OPERATION,
+                import_audit,
+                Outcome::Success,
+            );
+            replica
+                .confirm_audit(
+                    &follower_db,
+                    follower_ledger.path(),
+                    follower_uid,
+                    import_audit,
+                )
+                .unwrap();
             let stored = follower_db
                 .query_row("SELECT value FROM secrets WHERE item = ?1", [item], |row| {
                     Ok(SecretBytes::from_slice(row.get_ref(0)?.as_bytes()?))
@@ -621,6 +721,69 @@ mod tests {
                 .unwrap();
             assert_eq!(stored, expected);
         }
+    }
+
+    #[test]
+    fn invalid_audit_never_releases_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut db) = fixture_database(&dir.path().join("writer.db"));
+        let (enrollment, slot, writer, _) = fixture_enrollment();
+        let replica = LocalReplica::new(
+            &enrollment,
+            BTreeMap::from([(slot, "fixture/default/ALPHA".into())]),
+        )
+        .unwrap();
+        let transaction = Uuid::new_v4();
+        let sequence = replica
+            .capture_checkpoint(&mut db, &writer, transaction)
+            .unwrap();
+
+        for (operation, phases) in [
+            (IMPORT_OPERATION, [Outcome::Attempt, Outcome::Success]),
+            (CAPTURE_OPERATION, [Outcome::Attempt, Outcome::Unknown]),
+        ] {
+            let ledger = tempfile::tempdir().unwrap();
+            let uid = audit_event(ledger.path(), operation, transaction, phases[0]);
+            audit_event(ledger.path(), operation, transaction, phases[1]);
+            assert!(matches!(
+                replica.confirm_capture(&db, ledger.path(), uid, transaction),
+                Err(StorageError::PendingAudit)
+            ));
+            audit_event(ledger.path(), operation, transaction, Outcome::Success);
+            assert!(
+                replica
+                    .confirm_capture(&db, ledger.path(), uid, transaction)
+                    .is_err()
+            );
+            assert!(replica.outbound(&db, sequence).unwrap().is_none());
+        }
+
+        let ledger = tempfile::tempdir().unwrap();
+        let uid = audit_event(
+            ledger.path(),
+            CAPTURE_OPERATION,
+            transaction,
+            Outcome::Attempt,
+        );
+        audit_event(
+            ledger.path(),
+            CAPTURE_OPERATION,
+            transaction,
+            Outcome::Success,
+        );
+        Connection::open(ledger.path().join(crate::audit::DB_NAME))
+            .unwrap()
+            .execute(
+                "UPDATE events SET actor = 'different' WHERE sequence = 1",
+                [],
+            )
+            .unwrap();
+        assert!(
+            replica
+                .confirm_capture(&db, ledger.path(), uid, transaction)
+                .is_err()
+        );
+        assert!(replica.outbound(&db, sequence).unwrap().is_none());
     }
 
     #[test]
