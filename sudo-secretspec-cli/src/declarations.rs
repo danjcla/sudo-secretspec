@@ -596,6 +596,8 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
         return Err(denied("installed declaration boundary changed"));
     }
     if std::env::current_exe()?.canonicalize()? != client.canonicalize()?
+        || crate::version_pair::installed_version(client).as_deref()
+            != Some(crate::version_pair::VERSION)
         || digest(&fs::read(client)?) != digest(&fs::read(broker)?)
     {
         return Err(denied(
@@ -986,11 +988,7 @@ secrets = ["UNCHANGED"]
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
         let outgoing = lock_directory(old.path(), true).unwrap();
-        assert!(
-            incoming_vault_guard(old.path(), Some(&outgoing))
-                .unwrap()
-                .is_none()
-        );
+        assert!(second_lock(old.path(), Some(&outgoing)).unwrap().is_none());
         // Both locks remain held across the route change.
         let incoming = second_lock(new.path(), Some(&outgoing)).unwrap().unwrap();
         assert_eq!(
