@@ -5,15 +5,17 @@
 //! the resulting receipt before exposing the new state.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
 
 use age::x25519::Identity;
 use ed25519_dalek::SigningKey;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionBehavior, params};
 use secretspec::SecretBytes;
 use secretspec::sqlite_history::{capture_history, write_live_value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::Cursor;
 use super::enrollment::VerifiedEnrollment;
@@ -248,30 +250,23 @@ impl<'a> LocalReplica<'a> {
         let mut changes = Vec::with_capacity(self.items.len());
         let mut size = BATCH_HEADER_LEN;
         for (&slot, item) in &self.items {
-            // Ask SQLite for the byte length before copying plaintext. Legacy
-            // TEXT needs a BLOB projection to count bytes, including NULs.
-            let byte_length: Option<i64> = tx
-                .query_row(
-                    "SELECT CASE typeof(value)
-                    WHEN 'blob' THEN length(value)
-                    ELSE length(CAST(value AS BLOB))
-                 END FROM secrets WHERE item = ?1",
-                    [item],
-                    |row| row.get(0),
-                )
+            let rowid: Option<i64> = tx
+                .query_row("SELECT rowid FROM secrets WHERE item = ?1", [item], |row| {
+                    row.get(0)
+                })
                 .optional()?;
-            let length = byte_length
-                .map(usize::try_from)
-                .transpose()
-                .map_err(|_| BatchError::Oversize)?;
-            size = encoded_size_with(size, length)?;
-            let value = if length.is_some() {
-                Some(
-                    tx.query_row("SELECT value FROM secrets WHERE item = ?1", [item], |row| {
-                        Ok(SecretBytes::from_slice(row.get_ref(0)?.as_bytes()?))
-                    })?,
-                )
+            let value = if let Some(rowid) = rowid {
+                // The incremental column API gives us the physical byte size
+                // of TEXT and BLOB without materializing the value to size it.
+                let mut blob = tx.blob_open(DatabaseName::Main, "secrets", "value", rowid, true)?;
+                let length = blob.len();
+                size = encoded_size_with(size, Some(length))?;
+                let mut value = Zeroizing::new(vec![0; length]);
+                blob.read_exact(&mut value)
+                    .map_err(|_| StorageError::Store)?;
+                Some(SecretBytes::from_vec(std::mem::take(&mut *value)))
             } else {
+                size = encoded_size_with(size, None)?;
                 None
             };
             changes.push(Change { slot, value });
@@ -413,12 +408,14 @@ fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
 }
 
 fn require_connection(db: &Connection) -> Result<(), StorageError> {
+    let encoding: String = db.pragma_query_value(None, "encoding", |row| row.get(0))?;
     let journal: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     let synchronous: i64 = db.pragma_query_value(None, "synchronous", |row| row.get(0))?;
     let secure_delete: i64 = db.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
     let foreign_keys: bool = db.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     let trusted_schema: bool = db.pragma_query_value(None, "trusted_schema", |row| row.get(0))?;
-    if journal != "delete"
+    if encoding != "UTF-8"
+        || journal != "delete"
         || synchronous < 2
         || secure_delete != 1
         || !foreign_keys
@@ -629,20 +626,29 @@ mod tests {
     #[test]
     fn capture_refuses_an_oversized_slot_without_creating_an_outbox_position() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, mut db) = fixture_database(&dir.path().join("large-fixture.db"));
         let (enrollment, slot, writer, _) = fixture_enrollment();
         let item = "fixture/default/ALPHA";
-        db.execute(
-            "INSERT INTO secrets (item, value) VALUES (?1, zeroblob(?2))",
-            params![item, super::super::MAX_PAYLOAD as i64 + 1],
-        )
-        .unwrap();
         let replica =
             LocalReplica::new(&enrollment, BTreeMap::from([(slot, item.into())])).unwrap();
-        assert!(matches!(
-            replica.capture_checkpoint(&mut db, &writer, Uuid::new_v4()),
-            Err(StorageError::Batch(BatchError::Oversize))
-        ));
-        assert_eq!(replica.pending_capture_audit(&db).unwrap(), None);
+        for legacy_text in [false, true] {
+            let (_, mut db) = fixture_database(&dir.path().join(format!("large-{legacy_text}.db")));
+            let insert = if legacy_text {
+                db.execute_batch(
+                    "DROP TABLE secrets;
+                     CREATE TABLE secrets (item TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;",
+                )
+                .unwrap();
+                "INSERT INTO secrets (item, value) VALUES (?1, CAST(zeroblob(?2) AS TEXT))"
+            } else {
+                "INSERT INTO secrets (item, value) VALUES (?1, zeroblob(?2))"
+            };
+            db.execute(insert, params![item, super::super::MAX_PAYLOAD as i64 + 1])
+                .unwrap();
+            assert!(matches!(
+                replica.capture_checkpoint(&mut db, &writer, Uuid::new_v4()),
+                Err(StorageError::Batch(BatchError::Oversize))
+            ));
+            assert_eq!(replica.pending_capture_audit(&db).unwrap(), None);
+        }
     }
 }
