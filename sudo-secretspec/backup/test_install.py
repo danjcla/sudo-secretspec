@@ -261,6 +261,8 @@ class InstallFlowTests(Sandbox):
                     Path(str(key) + '.pub').write_text('ssh-ed25519 synthetic comment\n')
                 return b'ssh-ed25519 synthetic\n'
             if name == 'sudo':
+                if '-G' in argv:
+                    return b'hostname mirror.example\nport 2222\nhostkeyalias test-mirror\n'
                 if not data:
                     return b'remote-key'
                 payload = json.loads(data)
@@ -527,6 +529,35 @@ class CompactSandbox(Sandbox):
 
 
 class FreshCompactInstallTests(CompactSandbox):
+    def test_dedicated_remote_user_reaches_bootstrap_and_survives_rerun(self):
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform=platform):
+                self.setUp()
+                argv, layout = self.route(platform)
+                archive = ['--compact-archive', str(layout.state / 'compact')]
+                login = ['--remote-user', 'dedicated-backup']
+                destination = 'dedicated-backup@backup-host'
+                mirror = destination + ':/srv/history.git'
+                self.run_main(argv + login + archive)
+                config = self.installed_config(layout)
+                self.assertEqual(config['compact_remote'], mirror)
+                self.assertIn('IdentitiesOnly=yes', config['ssh_command'])
+                self.assertIn('-F /dev/null -o HostName=mirror.example -p 2222', config['ssh_command'])
+                self.assertIn('HostKeyAlias=test-mirror', config['ssh_command'])
+                bootstrap = [cmd for cmd in self.commands if Path(cmd[0]).name == 'sudo']
+                self.assertTrue(bootstrap)
+                self.assertTrue(all(cmd[1:3] == ['-u', 'operator'] and destination in cmd
+                                    for cmd in bootstrap))
+
+                self.assert_refused(argv + archive, 'remote user.*differs')
+                self.assert_refused(argv + archive + ['--remote-user', 'other'], 'remote user.*differs')
+                self.run_main(argv + login + archive)
+                probes = [cmd for cmd in self.commands if 'ls-remote' in cmd]
+                self.assertEqual(len(probes), 1)
+                self.assertIn(mirror, probes[0])
+                self.assertIn('GIT_SSH_COMMAND=' + config['ssh_command'], probes[0])
+                self.assertEqual(self.payloads, [])
+
     def test_fresh_compact_install_names_only_the_dedicated_archive_and_mirror(self):
         for platform in ('linux', 'darwin'):
             with self.subTest(platform=platform):

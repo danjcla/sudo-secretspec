@@ -5,8 +5,8 @@
 //! without mutating.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1489,11 +1489,43 @@ pub fn run(req: InstallRequest) -> Result<(), InstallError> {
     run_for_host(platform::host(), req)
 }
 
+fn read_install_manifest(path: &Path, label: &str) -> Result<String, InstallError> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(InstallError::Denied(format!(
+            "{label} must be a regular file"
+        )));
+    }
+    let mut manifest = String::new();
+    file.read_to_string(&mut manifest)?;
+    let document = manifest
+        .parse::<toml::Table>()
+        .map_err(|_| InstallError::Denied(format!("{label} must be valid TOML")))?;
+    let revision = document
+        .get("project")
+        .and_then(|project| project.get("revision"))
+        .and_then(toml::Value::as_str);
+    if revision != Some("1.0") {
+        return Err(InstallError::Denied(format!(
+            "{label} must contain revision = \"1.0\" in [project]"
+        )));
+    }
+    Ok(manifest)
+}
+
 fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), InstallError> {
     if let Some(message) = platform::lifecycle_refusal_for(host, platform::BROKER_PATH, "install") {
         return Err(InstallError::Denied(message));
     }
     require_root(host)?;
+    let declarations = req
+        .declarations
+        .as_deref()
+        .map(|path| read_install_manifest(path, "declarations"))
+        .transpose()?;
     let _installation_guard = if req.dry_run {
         None
     } else {
@@ -1517,13 +1549,6 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
     validate_vault_realpath(&initial_vault_real, Path::new(platform::VAULT_REAL_PARENT))?;
     crate::config::Config::parse(&config_toml(&req, &initial_vault_real))
         .map_err(|e| InstallError::Denied(e.to_string()))?;
-    if let Some(decl) = &req.declarations
-        && (!decl.is_file() || decl.is_symlink())
-    {
-        return Err(InstallError::Denied(
-            "declarations must be a regular file".into(),
-        ));
-    }
     validate_protected_ancestors(host)?;
 
     // Resolve and validate the source media before the dry-run return, not
@@ -1612,6 +1637,7 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
                     manifest_path.display()
                 )));
             }
+            read_install_manifest(&manifest_path, "adopted runtime manifest")?;
             validate_adopted_env_if_present(&req.vault)?;
             let vault_real = resolve_path(&req.vault);
             validate_vault_realpath(&vault_real, Path::new(platform::VAULT_REAL_PARENT))?;
@@ -1649,6 +1675,7 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
                 manifest.display()
             )));
         }
+        read_install_manifest(&manifest, "adopted runtime manifest")?;
         validate_adopted_env_if_present(&req.vault)?;
     }
 
@@ -1765,11 +1792,11 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
             broker_version.as_deref().unwrap_or("unavailable"),
         )));
     }
-    if let Some(decl) = &req.declarations {
-        install_file(
+    if let Some(declarations) = &declarations {
+        write_bytes(
             host,
-            decl,
             &declarations_dst,
+            declarations.as_bytes(),
             require_mode(&declarations_dst)?,
             &owner(&declarations_dst),
         )?;

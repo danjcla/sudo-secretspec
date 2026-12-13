@@ -236,6 +236,18 @@ jobs:
             getfacl -p /opt
             sudo setfacl --remove-all --remove-default /opt
           fi
+          bad_spec="$RUNNER_TEMP/no-project-revision.toml"
+          printf '%s\n' '[project]' 'name = "missing-revision"' > "$bad_spec"
+          for mode in --dry-run --non-interactive; do
+            # The runner owns the log file.
+            # shellcheck disable=SC2024
+            if sudo "$bootstrap" install "$mode" --declarations "$bad_spec" --operator "$USER" > "$RUNNER_TEMP/bad-spec.log" 2>&1; then
+              echo "installer accepted a declaration without a project revision" >&2
+              exit 1
+            fi
+            grep -F 'declarations must contain revision = "1.0" in [project]' "$RUNNER_TEMP/bad-spec.log"
+            test ! -e "$prefix"
+          done
           sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER" | tee "$RUNNER_TEMP/install.log"
           version=$("$client" --version)
           version=${version#sudo-secretspec }

@@ -108,9 +108,18 @@ sudo /usr/bin/python3 "$(brew --prefix sudo-secretspec)/share/sudo-secretspec/ba
 
 Without `--compact-archive` a first installation uses the full format.
 
+Use `--remote-user YOUR_MIRROR_USER` (0.21.1-sudo.17+) when the mirror uses a
+different login. `--operator` still names the local account that runs the
+bootstrap SSH connection. When `--remote-user` is omitted, the remote login
+defaults to the operator and takes precedence over the SSH alias's `User`.
+For a new setup with `--remote-user`, the installer records the alias's
+resolved hostname, port and host key alias for the root backup service.
+Use a directly reachable mirror.
+
 ### Running the installer again (0.21.1-sudo.12+)
 
-Run it again with the same `--operator`, `--remote-host` and `--remote-repo` to
+Run it again with the same `--operator`, `--remote-host`, `--remote-repo` and
+`--remote-user` (if supplied) to
 upgrade the helpers. A rerun keeps the format, archive, mirror, recipient, SSH
 command and other settings in the protected configuration. It creates no keys,
 copies none to the mirror, changes nothing on the mirror or in the pinned host

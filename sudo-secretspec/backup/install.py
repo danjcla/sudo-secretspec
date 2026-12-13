@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import pwd
+import re
 import shlex
 import shutil
 import stat
@@ -262,7 +263,7 @@ def check_rerun(prior, layout, target, compact_archive):
     if not mirror or not prior.get('recipient'):
         raise RuntimeError('existing configuration lacks its mirror or recipient; repair it first')
     if mirror != target:
-        raise RuntimeError('the requested operator, host and repository differ from the configured %s; '
+        raise RuntimeError('the requested remote user, host or repository differs from the configured %s; '
                            'a rerun never changes the mirror'
                            % ('compact_remote' if compact else 'remote'))
     return mirror
@@ -573,7 +574,27 @@ print(json.dumps({'identity':str(identity)}))
 '''
 
 
-def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cmd):
+def resolved_mirror_options(ssh):
+    """Pin the operator's direct SSH destination for the root backup helper."""
+    config = dict(line.split(' ', 1) for line in command(
+        ssh[:-1] + ['-G', ssh[-1]]).decode().splitlines() if ' ' in line)
+    if any(config.get(key, 'none') != 'none' for key in ('proxycommand', 'proxyjump')):
+        raise RuntimeError('use a directly reachable mirror host with --remote-user')
+    host = config.get('hostname', '')
+    port = config.get('port', '')
+    alias = config.get('hostkeyalias')
+    if (not re.fullmatch(r'[A-Za-z0-9_.:\[\]-]+', host)
+            or not re.fullmatch(r'[0-9]{1,5}', port)
+            or not 1 <= int(port) <= 65535
+            or (alias and not re.fullmatch(r'[A-Za-z0-9_.:\[\]-]+', alias))):
+        raise RuntimeError('cannot pin mirror hostname, port or host key alias from SSH configuration')
+    options = ['-F', '/dev/null', '-o', 'HostName=' + host, '-p', port]
+    if alias:
+        options += ['-o', 'HostKeyAlias=' + alias]
+    return options
+
+
+def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cmd, mirror_options):
     """First install only: create keys and the append-only mirror, and verify recovery.
 
     Returns the public recipient and the restricted SSH command used for replication.
@@ -612,7 +633,7 @@ def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cm
     print('Both recovery key copies passed the decryption challenge', flush=True)
     known = Path(user.pw_dir) / '.ssh/known_hosts'
     write(keys / 'known_hosts', known.read_bytes())
-    ssh_command = shlex.join(['/usr/bin/ssh', '-i', str(sshkey), '-o', 'IdentitiesOnly=yes',
+    ssh_command = shlex.join(['/usr/bin/ssh', *mirror_options, '-i', str(sshkey), '-o', 'IdentitiesOnly=yes',
          '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes',
          '-o', 'UserKnownHostsFile=' + str(keys / 'known_hosts')])
     return recipient, ssh_command
@@ -628,9 +649,10 @@ def main(argv=None):
         p.error(NIXOS_REFUSAL)
     p.add_argument('--operator', required=True)
     p.add_argument('--remote-host', required=True,
-                   help='setup creates the bare repository on this host as the operator, stores a copy '
-                        'of the recovery key there, and adds a restricted replication key to the '
-                        'operator\'s authorized_keys')
+                   help='backup host or SSH alias; use --remote-user for the login')
+    p.add_argument('--remote-user',
+                   help='SSH login for the mirror (default: --operator); setup stores the recovery key '
+                        'and adds the restricted replication key under this account')
     p.add_argument('--remote-repo', required=True)
     p.add_argument('--compact-archive', metavar='DIRECTORY',
                    help='(0.21.1-sudo.12+) recommended for a first install: keep compact backups in this '
@@ -648,8 +670,12 @@ def main(argv=None):
             p.error(reason)
     elif sys.platform != 'darwin':
         p.error('automated backup installation supports macOS, Debian, and Ubuntu only')
-    if args.remote_host.startswith('-') or any(c.isspace() for c in args.remote_host):
+    if not args.remote_host or args.remote_host.startswith('-') or '@' in args.remote_host or any(
+            c.isspace() for c in args.remote_host):
         p.error('remote host must be a hostname or configured SSH alias')
+    remote_user = args.operator if args.remote_user is None else args.remote_user
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', remote_user):
+        p.error('remote user must be a login name')
     if not args.remote_repo.startswith('/') or '\n' in args.remote_repo or '\r' in args.remote_repo:
         p.error('remote repo must be an absolute single-line path')
     if os.geteuid() != 0:
@@ -670,7 +696,7 @@ def main(argv=None):
         age_keygen = args.age_keygen or shutil.which('age-keygen') or '/opt/homebrew/bin/age-keygen'
     # Every refusal about the requested format, paths or mirror happens here,
     # before anything on this host or the mirror changes.
-    remote = args.operator + '@' + args.remote_host
+    remote = remote_user + '@' + args.remote_host
     target = remote + ':' + args.remote_repo
     identity = keys / 'recovery.agekey'
     # Bootstrap uses the operator's existing SSH identity, not the broken vault.
@@ -695,13 +721,15 @@ def main(argv=None):
             raise RuntimeError('compact mirror must be a new or empty bare repository')
         if found.get('recovery_key') and not identity.exists():
             raise RuntimeError('the mirror account already holds a recovery key and this host has none; '
-                               'use another account or restore the matching identity')
+                               'use --remote-user to select a dedicated account or restore the matching '
+                               'local recovery identity')
     else:
         status = state / 'status.json'
         if status.exists() and json.loads(status.read_text()).get('archive_format') == 'compact':
             raise RuntimeError('this host last wrote a compact archive; restore its configuration '
                                'instead of installing the full format over it')
     compact = 'compact_archive' in prior if existing else bool(args.compact_archive)
+    mirror_options = resolved_mirror_options(ssh) if not existing and args.remote_user is not None else []
     for path in (prefix, state, keys):
         directory(path)
     print('Installing protected helpers' + ('' if existing else ' and independent keys'), flush=True)
@@ -714,7 +742,7 @@ def main(argv=None):
     write(prefix / 'age-keygen', Path(age_keygen).resolve().read_bytes(), 0o700)
     if not existing:
         recipient, ssh_command = provision(user, prefix, state, keys, identity, args.remote_repo,
-                                           compact, ssh, remote_cmd)
+                                           compact, ssh, remote_cmd, mirror_options)
     health_dir = layout.health.parent
     if not linux:
         directory(Path('/usr/local/var'), 0o755)
