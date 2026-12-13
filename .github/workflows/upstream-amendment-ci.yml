@@ -1,0 +1,18 @@
+name: Upstream declaration amendment checks
+on:
+  push:
+    branches: [ci/run/upstream-amendment-ce2017e4]
+
+permissions:
+  contents: read
+
+jobs:
+  amendment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ce2017e41adf0ecab2fe23bd46374babbc679bab
+          persist-credentials: false
+      - run: cargo test -p secretspec --locked --no-default-features --lib spec_amendment::tests
