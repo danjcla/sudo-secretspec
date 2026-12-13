@@ -262,7 +262,8 @@ class InstallFlowTests(Sandbox):
                 return b'ssh-ed25519 synthetic\n'
             if name == 'sudo':
                 if '-G' in argv:
-                    return b'hostname mirror.example\nport 2222\nhostkeyalias test-mirror\n'
+                    return (b'hostname mirror.example\nport 2222\nhostkeyalias test-mirror\n'
+                            b'identityfile ~/.ssh/operator-key\n')
                 if not data:
                     return b'remote-key'
                 payload = json.loads(data)
@@ -544,10 +545,17 @@ class FreshCompactInstallTests(CompactSandbox):
                 self.assertIn('IdentitiesOnly=yes', config['ssh_command'])
                 self.assertIn('-F /dev/null -o HostName=mirror.example -p 2222', config['ssh_command'])
                 self.assertIn('HostKeyAlias=test-mirror', config['ssh_command'])
-                bootstrap = [cmd for cmd in self.commands if Path(cmd[0]).name == 'sudo']
+                bootstrap = [cmd for cmd in self.commands
+                             if Path(cmd[0]).name == 'sudo' and '-G' not in cmd]
                 self.assertTrue(bootstrap)
                 self.assertTrue(all(cmd[1:3] == ['-u', 'operator'] and destination in cmd
                                     for cmd in bootstrap))
+                for cmd in bootstrap:
+                    self.assertEqual(cmd[cmd.index('-S') + 1], 'none')
+                    self.assertEqual(cmd[cmd.index('-F') + 1], '/dev/null')
+                    self.assertIn('HostName=mirror.example', cmd)
+                    self.assertEqual(cmd[cmd.index('-i') + 1], '~/.ssh/operator-key')
+                self.assertNotIn('operator-key', config['ssh_command'])
 
                 self.assert_refused(argv + archive, 'remote user.*differs')
                 self.assert_refused(argv + archive + ['--remote-user', 'other'], 'remote user.*differs')

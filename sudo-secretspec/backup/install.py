@@ -576,8 +576,9 @@ print(json.dumps({'identity':str(identity)}))
 
 def resolved_mirror_options(ssh):
     """Pin the operator's direct SSH destination for the root backup helper."""
-    config = dict(line.split(' ', 1) for line in command(
-        ssh[:-1] + ['-G', ssh[-1]]).decode().splitlines() if ' ' in line)
+    settings = [line.split(' ', 1) for line in command(
+        ssh[:-1] + ['-G', ssh[-1]]).decode().splitlines() if ' ' in line]
+    config = dict(settings)
     if any(config.get(key, 'none') != 'none' for key in ('proxycommand', 'proxyjump')):
         raise RuntimeError('use a directly reachable mirror host with --remote-user')
     host = config.get('hostname', '')
@@ -591,7 +592,17 @@ def resolved_mirror_options(ssh):
     options = ['-F', '/dev/null', '-o', 'HostName=' + host, '-p', port]
     if alias:
         options += ['-o', 'HostKeyAlias=' + alias]
-    return options
+    # Reuse only the operator's authentication files for bootstrap. Resolve
+    # once, then connect without re-reading the operator's SSH configuration.
+    bootstrap_options = options.copy()
+    for setting, value in settings:
+        if setting == 'identityfile' and value != 'none':
+            bootstrap_options += ['-i', value]
+        elif setting in ('identityfile', 'certificatefile'):
+            bootstrap_options += ['-o', '%s=%s' % (setting, shlex.quote(value))]
+    if config.get('identitiesonly') == 'yes':
+        bootstrap_options += ['-o', 'IdentitiesOnly=yes']
+    return options, bootstrap_options
 
 
 def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cmd, mirror_options):
@@ -700,10 +711,14 @@ def main(argv=None):
     target = remote + ':' + args.remote_repo
     identity = keys / 'recovery.agekey'
     # Bootstrap uses the operator's existing SSH identity, not the broken vault.
-    ssh = ['/usr/bin/sudo', '-u', args.operator, '/usr/bin/ssh', '-o', 'BatchMode=yes',
+    ssh = ['/usr/bin/sudo', '-u', args.operator, '/usr/bin/ssh', '-S', 'none', '-o', 'BatchMode=yes',
            '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', remote]
     remote_cmd = shlex.join(['/usr/bin/python3', '-c', REMOTE_SETUP])
     prior, existing = read_configuration(config)
+    mirror_options = []
+    if not existing and args.remote_user is not None:
+        mirror_options, bootstrap_options = resolved_mirror_options(ssh)
+        ssh = ssh[:-1] + bootstrap_options + [remote]
     if existing:
         mirror = check_rerun(prior, layout, target, args.compact_archive)
         verify_existing_mirror(prior.get('ssh_command'), mirror)
@@ -729,7 +744,6 @@ def main(argv=None):
             raise RuntimeError('this host last wrote a compact archive; restore its configuration '
                                'instead of installing the full format over it')
     compact = 'compact_archive' in prior if existing else bool(args.compact_archive)
-    mirror_options = resolved_mirror_options(ssh) if not existing and args.remote_user is not None else []
     for path in (prefix, state, keys):
         directory(path)
     print('Installing protected helpers' + ('' if existing else ' and independent keys'), flush=True)
