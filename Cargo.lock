@@ -7051,6 +7051,7 @@ name = "sudo-secretspec-cli"
 version = "0.21.1-sudo.16"
 dependencies = [
  "age",
+ "bech32",
  "clap",
  "dotenv-ng",
  "ed25519-dalek",
@@ -7065,6 +7066,7 @@ dependencies = [
  "time",
  "toml 1.1.4+spec-1.1.0",
  "uuid",
+ "x25519-dalek",
  "zeroize",
 ]
 

@@ -71,7 +71,8 @@ Use a group enrollment document signed with an offline operator key. Pin the
 group key through a trusted channel and bind each epoch to its predecessor,
 writer incarnation, per-host signing and encryption keys, exact approved
 slot set and recipients. Both sender and recipient must approve that set
-before the sender encrypts any value. Start followers from a signed checkpoint
+before the sender encrypts any value. Enrollment verifies possession of the
+recipient key using a challenge with no vault content. Start followers from a signed checkpoint
 with explicit absences and the stream position. Reconcile existing values
 explicitly before importing a checkpoint.
 
