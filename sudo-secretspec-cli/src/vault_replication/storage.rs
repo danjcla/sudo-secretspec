@@ -449,7 +449,7 @@ fn require_connection(db: &Connection) -> Result<(), StorageError> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::super::enrollment::Enrollment;
     use super::super::payload::{Batch, Change};
@@ -511,6 +511,13 @@ mod tests {
         (enrollment, slot, writer, identity)
     }
 
+    fn fixture_ledger() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     fn audit_event(directory: &Path, operation: &str, transaction: Uuid, phase: Outcome) -> u32 {
         let uid = directory.metadata().unwrap().uid();
         append_event(
@@ -539,6 +546,7 @@ mod tests {
     #[test]
     fn batch_history_cursor_and_audit_receipt_commit_or_roll_back_together() {
         let dir = tempfile::tempdir().unwrap();
+        let ledger = fixture_ledger();
         let path = dir.path().join("fixture.db");
         let (_, mut db) = fixture_database(&path);
         let original_history: i64 = db
@@ -594,19 +602,29 @@ mod tests {
             replica.apply(&mut db, &sealed.bytes, &identity, Uuid::new_v4()),
             Err(StorageError::PendingAudit)
         ));
-        let uid = audit_event(dir.path(), IMPORT_OPERATION, transaction, Outcome::Attempt);
+        let uid = audit_event(
+            ledger.path(),
+            IMPORT_OPERATION,
+            transaction,
+            Outcome::Attempt,
+        );
         assert!(matches!(
-            replica.confirm_audit(&db, dir.path(), uid, transaction),
+            replica.confirm_audit(&db, ledger.path(), uid, transaction),
             Err(StorageError::PendingAudit)
         ));
-        audit_event(dir.path(), IMPORT_OPERATION, transaction, Outcome::Success);
+        audit_event(
+            ledger.path(),
+            IMPORT_OPERATION,
+            transaction,
+            Outcome::Success,
+        );
         assert!(
             replica
-                .confirm_audit(&db, dir.path(), uid, Uuid::new_v4())
+                .confirm_audit(&db, ledger.path(), uid, Uuid::new_v4())
                 .is_err()
         );
         replica
-            .confirm_audit(&db, dir.path(), uid, transaction)
+            .confirm_audit(&db, ledger.path(), uid, transaction)
             .unwrap();
         assert_eq!(
             replica
@@ -631,8 +649,8 @@ mod tests {
     #[test]
     fn confirmed_writer_checkpoints_reach_a_separate_replica_through_the_relay() {
         let dir = tempfile::tempdir().unwrap();
-        let writer_ledger = tempfile::tempdir().unwrap();
-        let follower_ledger = tempfile::tempdir().unwrap();
+        let writer_ledger = fixture_ledger();
+        let follower_ledger = fixture_ledger();
         let (mut secrets, mut writer_db) = fixture_database(&dir.path().join("writer.db"));
         let (_, mut follower_db) = fixture_database(&dir.path().join("follower.db"));
         let (enrollment, slot, writer, follower) = fixture_enrollment();
@@ -742,7 +760,7 @@ mod tests {
             (IMPORT_OPERATION, [Outcome::Attempt, Outcome::Success]),
             (CAPTURE_OPERATION, [Outcome::Attempt, Outcome::Unknown]),
         ] {
-            let ledger = tempfile::tempdir().unwrap();
+            let ledger = fixture_ledger();
             let uid = audit_event(ledger.path(), operation, transaction, phases[0]);
             audit_event(ledger.path(), operation, transaction, phases[1]);
             assert!(matches!(
@@ -758,7 +776,7 @@ mod tests {
             assert!(replica.outbound(&db, sequence).unwrap().is_none());
         }
 
-        let ledger = tempfile::tempdir().unwrap();
+        let ledger = fixture_ledger();
         let uid = audit_event(
             ledger.path(),
             CAPTURE_OPERATION,
