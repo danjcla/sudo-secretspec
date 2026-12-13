@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub mod enrollment;
+
 // Version tags domain-separate our Ed25519 signatures from other uses.
 const MAGIC: &[u8; 8] = b"SSVRPL\0\x01";
 const GROUP_END: usize = MAGIC.len() + 16;
@@ -53,7 +55,7 @@ pub enum EnvelopeError {
 }
 
 /// Non-secret context pinned separately from the ciphertext relay.
-pub struct Stream {
+struct Stream {
     pub group: Uuid,
     pub epoch: NonZeroU64,
     pub enrollment_digest: [u8; 32],
