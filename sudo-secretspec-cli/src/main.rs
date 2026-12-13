@@ -176,8 +176,10 @@ enum Cmd {
     /// Run the staged release's authenticated installer for the existing
     /// boundary. On NixOS, change the module and rebuild instead.
     ///
-    /// Typical short form, after the package is installed or upgraded:
-    ///   sudo-secretspec upgrade
+    /// Activate the first release with this command from staged media:
+    ///   "$(brew --prefix sudo-secretspec)/libexec/sudo-secretspec" upgrade
+    ///   /usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec upgrade
+    /// On subsequent releases, run `sudo-secretspec upgrade`.
     Upgrade,
     /// Install or adopt the privileged boundary.
     ///
@@ -215,9 +217,6 @@ enum Cmd {
         /// Never prompt; fail if required values cannot be defaulted.
         #[arg(long)]
         non_interactive: bool,
-        /// Carry the upgrade checks across the authenticated installer handoff.
-        #[arg(long, hide = true)]
-        upgrade_guard: bool,
     },
     /// Remove the privileged boundary this installer owns.
     ///
@@ -485,21 +484,7 @@ fn main() {
             };
             println!("{message} Run template-check to verify exact bytes.");
         }
-        Cmd::Upgrade => {
-            require_imperative_installer("upgrade");
-            if let Err(error) = sudo_secretspec_cli::upgrade::reexec_or_activate() {
-                eprintln!("sudo-secretspec: {error}");
-                std::process::exit(2);
-            }
-            let mut req =
-                sudo_secretspec_cli::install::InstallRequest::from_cli(None, false, false);
-            // The elevated run re-validates the boundary under the lifecycle
-            // lock: refuse a downgrade or an unverifiable boundary before any
-            // artifact is written, even if the unprivileged preflight was
-            // raced.
-            req.upgrade_guard = true;
-            run_install(req, None, None, None, None, None, false);
-        }
+        Cmd::Upgrade => run_upgrade(),
         Cmd::Install {
             declarations,
             dry_run,
@@ -510,24 +495,19 @@ fn main() {
             operator,
             profile,
             non_interactive,
-            upgrade_guard,
-        } => {
-            let mut req = sudo_secretspec_cli::install::InstallRequest::from_cli(
+        } => run_install(
+            sudo_secretspec_cli::install::InstallRequest::from_cli(
                 declarations,
                 dry_run,
                 adopt_existing,
-            );
-            req.upgrade_guard = upgrade_guard;
-            run_install(
-                req,
-                vault,
-                service_user,
-                service_group,
-                operator,
-                profile,
-                non_interactive,
-            );
-        }
+            ),
+            vault,
+            service_user,
+            service_group,
+            operator,
+            profile,
+            non_interactive,
+        ),
         Cmd::Uninstall {
             dry_run,
             purge_vault,
@@ -832,6 +812,35 @@ fn detect_existing_vault() -> Option<sudo_secretspec_cli::install::ExistingVault
     })
 }
 
+fn run_upgrade() {
+    require_imperative_installer("upgrade");
+    if let Err(error) = sudo_secretspec_cli::upgrade::reexec_or_activate() {
+        eprintln!("sudo-secretspec: {error}");
+        std::process::exit(2);
+    }
+    if let Err(error) = sudo_secretspec_cli::install::preflight_media(None) {
+        eprintln!("upgrade denied: {error}");
+        std::process::exit(2);
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        let status = authenticated_sudo().arg(self_exe()).arg("upgrade").status();
+        match status {
+            Ok(status) if status.success() => return,
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => {
+                eprintln!("cannot elevate upgrade: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let mut req = sudo_secretspec_cli::install::InstallRequest::from_cli(None, false, true);
+    req.upgrade_guard = true;
+    if let Err(error) = sudo_secretspec_cli::install::run(req) {
+        eprintln!("upgrade denied: {error}");
+        std::process::exit(2);
+    }
+}
+
 fn run_install(
     mut req: sudo_secretspec_cli::install::InstallRequest,
     vault: Option<PathBuf>,
@@ -957,9 +966,6 @@ fn run_install(
     if unsafe { libc::geteuid() } != 0 {
         let mut cmd = authenticated_sudo();
         cmd.arg(self_exe()).arg("install");
-        if req.upgrade_guard {
-            cmd.arg("--upgrade-guard");
-        }
         if let Some(decl) = &req.declarations {
             cmd.arg("--declarations").arg(decl);
         }
@@ -2032,26 +2038,6 @@ mod tests {
     const OLD_BROKER_STDERR: &str = "error: unexpected argument '--reason-sha256' found\n\n  \
          tip: a similar argument exists: '--reason'\n\nUsage: sudo-secretspec __broker \
          <OPERATION>\n\nFor more information, try '--help'.\n";
-
-    #[test]
-    fn the_authenticated_install_can_carry_the_upgrade_guard() {
-        for args in [
-            vec!["sudo-secretspec", "install", "--non-interactive"],
-            vec![
-                "sudo-secretspec",
-                "install",
-                "--non-interactive",
-                "--upgrade-guard",
-            ],
-        ] {
-            let expected = args.contains(&"--upgrade-guard");
-            let parsed = Cli::try_parse_from(args).unwrap();
-            assert!(matches!(
-                parsed.cmd,
-                Cmd::Install { upgrade_guard, .. } if upgrade_guard == expected
-            ));
-        }
-    }
 
     #[test]
     fn an_older_broker_rejecting_the_digest_flag_gets_the_upgrade_hint() {

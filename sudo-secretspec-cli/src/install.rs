@@ -100,7 +100,7 @@ impl InstallRequest {
 /// `upgrade` only replaces a boundary whose recorded release it can compare
 /// against, so a missing config, an unreadable one, or an older staged
 /// package each names exactly what stopped the activation.
-pub fn validate_upgrade_boundary(config_path: &Path) -> Result<(), InstallError> {
+fn validate_upgrade_boundary(config_path: &Path) -> Result<crate::config::Config, InstallError> {
     let content = match fs::read_to_string(config_path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -117,19 +117,18 @@ pub fn validate_upgrade_boundary(config_path: &Path) -> Result<(), InstallError>
             )));
         }
     };
-    let version = crate::config::Config::parse(&content)
-        .ok()
-        .and_then(|config| config.version);
-    let Some(previous) = version else {
-        return Err(InstallError::Denied(
+    let unverifiable = || {
+        InstallError::Denied(
             "cannot verify the release of the installed boundary; nothing was changed. Run \
              `sudo-secretspec doctor` to inspect it, then install from the package media after \
              reviewing its output"
                 .into(),
-        ));
+        )
     };
-    match version_pair::is_older_release(version_pair::VERSION, &previous) {
-        Some(false) => Ok(()),
+    let config = crate::config::Config::parse(&content).map_err(|_| unverifiable())?;
+    let previous = config.version.as_deref().ok_or_else(unverifiable)?;
+    match version_pair::is_older_release(version_pair::VERSION, previous) {
+        Some(false) => Ok(config),
         Some(true) => Err(InstallError::Denied(format!(
             "refusing to downgrade the installed boundary from {previous} to {}; the staged \
              package is older than the installed boundary",
@@ -139,6 +138,25 @@ pub fn validate_upgrade_boundary(config_path: &Path) -> Result<(), InstallError>
             "cannot compare the staged and installed releases".into(),
         )),
     }
+}
+
+fn bind_upgrade_request(
+    req: &mut InstallRequest,
+    config: crate::config::Config,
+) -> Result<(), InstallError> {
+    let vault = &config.vault;
+    if !vault.is_dir() || vault.is_symlink() || resolve_path(vault) != config.vault_realpath {
+        return Err(InstallError::Denied(
+            "the installed boundary's recorded vault is unavailable; refusing to upgrade".into(),
+        ));
+    }
+    req.adopt_existing = true;
+    req.vault = config.vault;
+    req.service_user = config.service_user;
+    req.service_group = config.service_group;
+    req.profile = config.profile;
+    req.declarations = config.declarations;
+    Ok(())
 }
 
 /// Every absolute path the installer owns, with the mode it must be installed
@@ -1572,32 +1590,42 @@ fn read_install_manifest(path: &Path, label: &str) -> Result<String, InstallErro
     Ok(manifest)
 }
 
-fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), InstallError> {
+fn run_for_host(host: platform::Host, mut req: InstallRequest) -> Result<(), InstallError> {
     if let Some(message) = platform::lifecycle_refusal_for(host, platform::BROKER_PATH, "install") {
         return Err(InstallError::Denied(message));
     }
     require_root(host)?;
-    let declarations = req
-        .declarations
-        .as_deref()
-        .map(|path| read_install_manifest(path, "declarations"))
-        .transpose()?;
+    let read_declarations = |req: &InstallRequest| {
+        req.declarations
+            .as_deref()
+            .map(|path| read_install_manifest(path, "declarations"))
+            .transpose()
+    };
+    let mut declarations = if req.upgrade_guard {
+        None
+    } else {
+        read_declarations(&req)?
+    };
     let _installation_guard = if req.dry_run {
         None
     } else {
         Some(crate::declarations::installation_lock()?)
     };
-    // The upgrade route's authoritative check, under the same lock the
-    // artifact writes run under: the unprivileged preflight cannot be raced
-    // past this one.
-    if req.upgrade_guard {
-        crate::config::protect_shared_path(Path::new(CONFIG_PATH))
-            .map_err(|error| InstallError::Denied(error.to_string()))?;
-        validate_upgrade_boundary(Path::new(CONFIG_PATH))?;
-    }
     let declaration_guard = crate::declarations::lifecycle_vault_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| InstallError::Denied(e.to_string()))?;
+    if req.upgrade_guard {
+        crate::config::protect_shared_path(Path::new(CONFIG_PATH))
+            .map_err(|error| InstallError::Denied(error.to_string()))?;
+        let config = validate_upgrade_boundary(Path::new(CONFIG_PATH))?;
+        bind_upgrade_request(&mut req, config)?;
+        if declaration_guard.is_none() {
+            return Err(InstallError::Denied(
+                "cannot lock the installed vault for upgrade".into(),
+            ));
+        }
+        declarations = read_declarations(&req)?;
+    }
     if host == platform::Host::Linux {
         linux_install_prerequisites()?;
     }
@@ -2848,6 +2876,38 @@ mod tests {
         // Same release: accepted (reinstall unchanged).
         fs::write(&config, stamped(VERSION)).unwrap();
         validate_upgrade_boundary(&config).unwrap();
+    }
+
+    #[test]
+    fn guarded_upgrade_uses_only_the_installed_vault_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let config = || {
+            let mut config = crate::config::Config::parse(&installed_config(
+                "sudo-secretspec",
+                DEFAULT_USER,
+                DEFAULT_GROUP,
+            ))
+            .unwrap();
+            config.vault = vault.clone();
+            config.vault_realpath = dir.path().canonicalize().unwrap().join("vault");
+            config.profile = "recorded-profile".into();
+            config.declarations = None;
+            config
+        };
+
+        let mut req = InstallRequest::from_cli(Some(dir.path().join("other.toml")), false, false);
+        let original_vault = req.vault.clone();
+        assert!(bind_upgrade_request(&mut req, config()).is_err());
+        assert_eq!(req.vault, original_vault);
+        assert!(!req.adopt_existing);
+
+        fs::create_dir(&vault).unwrap();
+        bind_upgrade_request(&mut req, config()).unwrap();
+        assert_eq!(req.vault, vault);
+        assert_eq!(req.profile, "recorded-profile");
+        assert!(req.declarations.is_none());
+        assert!(req.adopt_existing);
     }
 
     #[test]
