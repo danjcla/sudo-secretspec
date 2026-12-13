@@ -10,6 +10,7 @@ use age::x25519::Identity;
 use super::{Cursor, EnvelopeError, MAX_PAYLOAD, Opened, Sealed, enrollment::VerifiedEnrollment};
 
 const MAGIC: &[u8; 8] = b"SSVRPLD\x01";
+pub(super) const BATCH_HEADER_LEN: usize = MAGIC.len() + 1 + 2;
 const UPDATE: u8 = 0;
 const CHECKPOINT: u8 = 1;
 const DELETE: u8 = 0;
@@ -108,18 +109,15 @@ fn validate_slots(
 }
 
 fn encode(kind: BatchKind, changes: &[&Change]) -> Result<SecretBytes, BatchError> {
-    let mut size = MAGIC.len() + 1 + 2;
+    let mut size = BATCH_HEADER_LEN;
     for change in changes {
-        size = size.checked_add(17).ok_or(BatchError::Oversize)?;
-        if let Some(value) = &change.value {
-            size = size
-                .checked_add(4)
-                .and_then(|length| length.checked_add(value.expose_secret().len()))
-                .ok_or(BatchError::Oversize)?;
-        }
-    }
-    if size > MAX_PAYLOAD {
-        return Err(BatchError::Oversize);
+        size = encoded_size_with(
+            size,
+            change
+                .value
+                .as_ref()
+                .map(|value| value.expose_secret().len()),
+        )?;
     }
 
     let mut bytes = Zeroizing::new(Vec::with_capacity(size));
@@ -144,6 +142,23 @@ fn encode(kind: BatchKind, changes: &[&Change]) -> Result<SecretBytes, BatchErro
         }
     }
     Ok(SecretBytes::from_slice(&bytes))
+}
+
+pub(super) fn encoded_size_with(
+    size: usize,
+    value_length: Option<usize>,
+) -> Result<usize, BatchError> {
+    let mut size = size.checked_add(17).ok_or(BatchError::Oversize)?;
+    if let Some(value_length) = value_length {
+        size = size
+            .checked_add(4)
+            .and_then(|size| size.checked_add(value_length))
+            .ok_or(BatchError::Oversize)?;
+    }
+    if size > MAX_PAYLOAD {
+        return Err(BatchError::Oversize);
+    }
+    Ok(size)
 }
 
 fn decode(mut bytes: &[u8], catalog: &[Uuid]) -> Result<Batch, BatchError> {
