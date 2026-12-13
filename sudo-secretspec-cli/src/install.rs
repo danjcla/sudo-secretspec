@@ -159,6 +159,30 @@ fn bind_upgrade_request(
     Ok(())
 }
 
+/// Read the one operator named by the broker grants in a managed policy.
+fn recorded_upgrade_operator<'a>(
+    policy: &'a str,
+    service_user: &str,
+    broker: &str,
+) -> Result<&'a str, InstallError> {
+    let grant = format!(" ALL=({service_user}) NOPASSWD: {broker} __broker ");
+    let refused = || {
+        InstallError::Denied(
+            "cannot identify a single operator in the installed broker policy; refusing to upgrade"
+                .into(),
+        )
+    };
+    let mut operators = policy
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| line.split_once(&grant).map(|(operator, _)| operator));
+    let operator = operators.next().ok_or_else(refused)?;
+    if !linux_identity_valid(operator) || operators.any(|name| name != operator) {
+        return Err(refused());
+    }
+    Ok(operator)
+}
+
 /// Every absolute path the installer owns, with the mode it must be installed
 /// at.
 ///
@@ -1619,6 +1643,11 @@ fn run_for_host(host: platform::Host, mut req: InstallRequest) -> Result<(), Ins
             .map_err(|error| InstallError::Denied(error.to_string()))?;
         let config = validate_upgrade_boundary(Path::new(CONFIG_PATH))?;
         bind_upgrade_request(&mut req, config)?;
+        crate::config::protect_shared_path(Path::new(SUDOERS_PATH))
+            .map_err(|error| InstallError::Denied(error.to_string()))?;
+        let policy = fs::read_to_string(SUDOERS_PATH)?;
+        req.operator =
+            recorded_upgrade_operator(&policy, &req.service_user, platform::BROKER_PATH)?.into();
         if declaration_guard.is_none() {
             return Err(InstallError::Denied(
                 "cannot lock the installed vault for upgrade".into(),
@@ -2876,6 +2905,28 @@ mod tests {
         // Same release: accepted (reinstall unchanged).
         fs::write(&config, stamped(VERSION)).unwrap();
         validate_upgrade_boundary(&config).unwrap();
+    }
+
+    #[test]
+    fn guarded_upgrade_preserves_the_operator_from_installed_broker_grants() {
+        for (policy, broker) in [
+            (
+                sudoers_text("existing-operator", "service"),
+                format!("{PREFIX}/libexec/sudo-secretspec"),
+            ),
+            (
+                linux_sudoers_text("existing-operator", "service").unwrap(),
+                platform::DEFAULT_BROKER_PATH.into(),
+            ),
+        ] {
+            assert_eq!(
+                recorded_upgrade_operator(&policy, "service", &broker).unwrap(),
+                "existing-operator",
+            );
+            let unrelated = policy.replace("existing-operator", "other-operator");
+            assert!(recorded_upgrade_operator(&(policy + &unrelated), "service", &broker).is_err());
+            assert!(recorded_upgrade_operator("", "service", &broker).is_err());
+        }
     }
 
     #[test]
