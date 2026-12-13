@@ -1429,7 +1429,8 @@ pub(crate) fn verify_successful_operation(
     verify_rows(&snapshot)?;
     let valid: bool = snapshot.query_row(
         "WITH matching AS (SELECT * FROM events WHERE transaction_id = ?1)
-         SELECT (SELECT count(*) FROM matching) = 2 AND EXISTS (
+         SELECT NOT EXISTS (SELECT 1 FROM events WHERE sequence <= 0)
+           AND (SELECT count(*) FROM matching) = 2 AND EXISTS (
              SELECT 1 FROM matching AS attempt, matching AS success
              WHERE attempt.sequence < success.sequence
                AND attempt.phase = 'attempt' AND attempt.result_code IS NULL

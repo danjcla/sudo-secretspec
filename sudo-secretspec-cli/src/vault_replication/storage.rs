@@ -515,7 +515,7 @@ mod tests {
         let uid = directory.metadata().unwrap().uid();
         append_event(
             directory,
-            &AppendEventRequest {
+            AppendEventRequest {
                 operation: operation.into(),
                 phase,
                 transaction,
@@ -771,8 +771,29 @@ mod tests {
             transaction,
             Outcome::Success,
         );
-        Connection::open(ledger.path().join(crate::audit::DB_NAME))
-            .unwrap()
+        let tampered = Connection::open(ledger.path().join(crate::audit::DB_NAME)).unwrap();
+        tampered
+            .execute(
+                "INSERT INTO events (
+                    sequence, timestamp_ns, transaction_id, phase, operation,
+                    actor, client, reason_sha256, command_basename, names_json,
+                    result_code, previous_hash, event_hash
+                ) SELECT 0, timestamp_ns, ?1, phase, operation,
+                    actor, client, reason_sha256, command_basename, names_json,
+                    result_code, previous_hash, event_hash || '0'
+                  FROM events WHERE sequence = 1",
+                [Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        assert!(
+            replica
+                .confirm_capture(&db, ledger.path(), uid, transaction)
+                .is_err()
+        );
+        tampered
+            .execute("DELETE FROM events WHERE sequence = 0", [])
+            .unwrap();
+        tampered
             .execute(
                 "UPDATE events SET actor = 'different' WHERE sequence = 1",
                 [],
