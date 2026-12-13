@@ -985,10 +985,16 @@ secrets = ["UNCHANGED"]
         }
     }
 
+    fn private_test_directory() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
     #[test]
     fn transition_locks_both_vaults_without_relocking_the_same_inode() {
-        let old = tempfile::tempdir().unwrap();
-        let new = tempfile::tempdir().unwrap();
+        let old = private_test_directory();
+        let new = private_test_directory();
         let outgoing = lock_directory(old.path(), true).unwrap();
         assert!(second_lock(old.path(), Some(&outgoing)).unwrap().is_none());
         // Both locks remain held across the route change.
@@ -1014,7 +1020,7 @@ secrets = ["UNCHANGED"]
 
     #[test]
     fn shared_consumers_and_exclusive_amendments_serialize() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_test_directory();
         let read = lock_directory(dir.path(), false).unwrap();
         assert!(lock_directory(dir.path(), false).is_ok());
         assert_eq!(
