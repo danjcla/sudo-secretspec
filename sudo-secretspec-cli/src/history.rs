@@ -112,6 +112,11 @@ pub struct VerifyResult {
 // Schema
 // ---------------------------------------------------------------------------
 
+/// On-disk schema version of this ledger. Same contract as the audit ledger:
+/// stamp an accepted unstamped or older shape, refuse a mismatched legacy
+/// file, refuse a newer-than-self stamp.
+const SCHEMA_VERSION: i64 = 1;
+
 fn ensure_schema(conn: &Connection) -> Result<(), HistoryError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (\
@@ -130,6 +135,28 @@ fn ensure_schema(conn: &Connection) -> Result<(), HistoryError> {
            entry_hash TEXT    NOT NULL\
          ) STRICT;",
     )?;
+    crate::store_version::stamp_schema_version(
+        conn,
+        "the manifest history ledger",
+        SCHEMA_VERSION,
+        &[
+            (
+                "entries",
+                &[
+                    "sequence",
+                    "timestamp_ns",
+                    "transaction_id",
+                    "operation",
+                    "manifest_blob",
+                    "manifest_sha256",
+                    "previous_hash",
+                    "entry_hash",
+                ],
+            ),
+            ("head", &["singleton", "sequence", "entry_hash"]),
+        ],
+    )
+    .map_err(HistoryError::Denied)?;
     Ok(())
 }
 

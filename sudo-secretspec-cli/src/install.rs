@@ -1057,6 +1057,7 @@ fn config_toml(req: &InstallRequest, vault_real: &Path) -> String {
          service_group = \"{group}\"\n\
          profile = \"{profile}\"\n\
          version = \"{version}\"\n\
+         upgrade_contract = {contract}\n\
          adopted_vault = {adopted}\n",
         prefix = PREFIX,
         vault = req.vault.display(),
@@ -1065,6 +1066,7 @@ fn config_toml(req: &InstallRequest, vault_real: &Path) -> String {
         group = req.service_group,
         profile = req.profile,
         version = VERSION,
+        contract = crate::upgrade::CONTRACT,
         adopted = req.adopt_existing,
     );
     if req.declarations.is_some() {
@@ -1928,6 +1930,14 @@ pub struct ExistingVault {
     pub service_user: String,
     pub service_group: String,
     pub origin: VaultOrigin,
+    /// Manifest profile the installed boundary resolves from, when the
+    /// boundary itself recorded one. An upgrade must not silently reset this
+    /// to `default` — the profile is part of what the boundary serves.
+    pub profile: Option<String>,
+    /// Declarations file the installed boundary compares against, when its
+    /// config names one. An upgrade must not silently detach the tracked
+    /// template; explicit `--declarations` still wins.
+    pub declarations: Option<PathBuf>,
 }
 
 /// Refusal for a fresh install onto a boundary that already exists.
@@ -2016,6 +2026,8 @@ pub fn detect_existing_vault(
                 service_user: user.into(),
                 service_group: group.into(),
                 origin: VaultOrigin::PathScan,
+                profile: None,
+                declarations: None,
             });
         }
     }
@@ -2037,6 +2049,8 @@ fn installed_identity(
         service_user: config.service_user,
         service_group: config.service_group,
         origin: VaultOrigin::InstalledConfig,
+        profile: Some(config.profile),
+        declarations: config.declarations,
     })
 }
 
@@ -2841,6 +2855,9 @@ adopted_vault = true
         assert_eq!(found.service_user, DEFAULT_USER);
         assert_eq!(found.service_group, DEFAULT_GROUP);
         assert_eq!(found.origin, VaultOrigin::InstalledConfig);
+        // What the boundary recorded is carried out, so an upgrade can keep it.
+        assert_eq!(found.profile.as_deref(), Some("default"));
+        assert!(found.declarations.is_some());
     }
 
     #[test]
@@ -2915,6 +2932,8 @@ adopted_vault = true
                 // from the scan after all -- and must demand the flag, even
                 // though a config exists.
                 origin: VaultOrigin::PathScan,
+                profile: None,
+                declarations: None,
             })
         );
     }

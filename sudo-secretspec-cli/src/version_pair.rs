@@ -77,10 +77,10 @@ pub fn mismatch(client: Option<&str>, broker: Option<&str>) -> Option<String> {
     match (client, broker) {
         (Some(client), Some(broker)) if client == broker => None,
         (Some(client), Some(broker)) => Some(format!(
-            "client version {client} and broker version {broker} differ; install both halves from the same release"
+            "client version {client} and broker version {broker} differ; run `sudo-secretspec upgrade` so both halves come from the same release"
         )),
         _ => Some(format!(
-            "cannot verify client version {} and broker version {}; install both halves from the same release",
+            "cannot verify client version {} and broker version {}; run `sudo-secretspec upgrade` so both halves come from the same release",
             client.unwrap_or("unavailable"),
             broker.unwrap_or("unavailable"),
         )),
@@ -89,6 +89,44 @@ pub fn mismatch(client: Option<&str>, broker: Option<&str>) -> Option<String> {
 
 pub fn request_version_arguments() -> [&'static str; 2] {
     [CLIENT_VERSION_OPTION, VERSION]
+}
+
+/// Order two release ids. `None` when either id is not a release this crate records.
+///
+/// The `sudo` lineage sorts after `djbclark` at the same upstream base, because
+/// that is the rename this fork shipped. A higher upstream base always wins.
+pub fn is_older_release(left: &str, right: &str) -> Option<bool> {
+    Some(release_rank(left)? < release_rank(right)?)
+}
+
+fn release_rank(value: &str) -> Option<(u32, u32, u32, u8, u32)> {
+    let value = release_version(value)?;
+    let (base, suffix) = value
+        .split_once('-')
+        .map_or((value, None), |(base, suffix)| (base, Some(suffix)));
+    let mut parts = base.split('.');
+    let (major, minor, patch) = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    if parts.next().is_some() {
+        return None;
+    }
+    let (family, serial) = match suffix {
+        None => (0, 0),
+        Some(suffix) => {
+            let (family, serial) = if let Some(serial) = suffix.strip_prefix("sudo.") {
+                (2, serial)
+            } else if let Some(serial) = suffix.strip_prefix("djbclark.") {
+                (1, serial)
+            } else {
+                return None;
+            };
+            (family, serial.parse().ok()?)
+        }
+    };
+    Some((major, minor, patch, family, serial))
 }
 
 #[cfg(test)]
@@ -122,5 +160,23 @@ mod tests {
         assert!(message.contains("client version unavailable"));
         assert!(message.contains(VERSION));
         assert!(!message.contains("untrusted input"));
+        assert!(message.contains("sudo-secretspec upgrade"));
+    }
+
+    #[test]
+    fn a_later_release_is_not_older_and_a_skipped_serial_still_orders() {
+        assert_eq!(
+            is_older_release("0.21.1-sudo.12", "0.21.1-sudo.17"),
+            Some(true)
+        );
+        assert_eq!(
+            is_older_release("0.21.1-sudo.17", "0.21.1-sudo.12"),
+            Some(false)
+        );
+        assert_eq!(
+            is_older_release("0.19.1-djbclark.30", "0.21.1-sudo.1"),
+            Some(true)
+        );
+        assert_eq!(is_older_release("0.21.1-sudo.16", "not-a-release"), None);
     }
 }

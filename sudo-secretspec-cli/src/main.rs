@@ -171,6 +171,16 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
+    /// Activate the boundary from the package already installed on this machine.
+    ///
+    /// One command covers a jump across any number of releases. The package
+    /// manager may skip intermediate versions; this runs `install` from the
+    /// newest package copy, and that copy applies every registered schema hop.
+    /// It does not downgrade. On NixOS, change the module and rebuild instead.
+    ///
+    /// Typical short form, after the package is installed or upgraded:
+    ///   sudo-secretspec upgrade
+    Upgrade,
     /// Install or adopt the privileged boundary.
     ///
     /// Typical short form:
@@ -362,6 +372,7 @@ fn main() {
                 | Cmd::Doctor { .. }
                 | Cmd::AmendDeclarations { .. }
                 | Cmd::Install { .. }
+                | Cmd::Upgrade
                 | Cmd::Rollback { .. }
                 | Cmd::Uninstall { .. }
         )
@@ -472,6 +483,22 @@ fn main() {
                 }
             };
             println!("{message} Run template-check to verify exact bytes.");
+        }
+        Cmd::Upgrade => {
+            require_imperative_installer("upgrade");
+            if let Err(error) = sudo_secretspec_cli::upgrade::reexec_or_activate() {
+                eprintln!("sudo-secretspec: {error}");
+                std::process::exit(2);
+            }
+            run_install(
+                sudo_secretspec_cli::install::InstallRequest::from_cli(None, false, false),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            );
         }
         Cmd::Install {
             declarations,
@@ -826,6 +853,20 @@ fn run_install(
         std::process::exit(2);
     }
 
+    // Before anything prompts: what the installed boundary recorded is what
+    // an upgrade keeps. The root-owned config carries the declarations file
+    // the boundary compares against, and resolve_declarations would otherwise
+    // look at the caller's working directory instead — detaching the tracked
+    // template on every upgrade that runs from anywhere else. An explicit
+    // --declarations still wins.
+    let detected = detect_existing_vault();
+    if let Some(existing) = detected.as_ref()
+        && req.declarations.is_none()
+        && existing.origin == sudo_secretspec_cli::install::VaultOrigin::InstalledConfig
+    {
+        req.declarations = existing.declarations.clone();
+    }
+
     req.declarations = match resolve_declarations(req.declarations.take(), non_interactive) {
         Ok(p) => p,
         Err(e) => {
@@ -834,7 +875,7 @@ fn run_install(
         }
     };
 
-    if let Some(existing) = detect_existing_vault()
+    if let Some(existing) = detected
         && vault.is_none()
     {
         // Adopting is the default only when the installed root-owned config
@@ -875,6 +916,14 @@ fn run_install(
             req.vault = existing.vault;
             req.service_user = existing.service_user;
             req.service_group = existing.service_group;
+            // An upgrade keeps the manifest profile the boundary serves from;
+            // silently resetting it to `default` would change which secrets
+            // resolve for every consumer. Explicit --profile still wins.
+            if profile.is_none() {
+                if let Some(recorded) = &existing.profile {
+                    req.profile = recorded.clone();
+                }
+            }
         }
     }
 
@@ -1091,7 +1140,7 @@ fn broker_hint(code: i32, broker_stderr: &str) -> Option<&'static str> {
     {
         return Some(
             "sudo-secretspec: the installed boundary predates this client (it rejects \
-             '--reason-sha256'); re-run `sudo-secretspec install`",
+             '--reason-sha256'); run `sudo-secretspec upgrade`",
         );
     }
     // SQLite's own words, which the broker passes through. The audit ledger

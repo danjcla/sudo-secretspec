@@ -115,6 +115,23 @@ crate::register_provider! {
     metadata: &super::catalog::SQLITE,
 }
 
+/// The one write-capable opener for a vault's `secrets.db` outside the
+/// provider: the broker's history verbs (`source-restore`, `source-destroy`).
+///
+/// They used to open the file with a bare `rusqlite::Connection::open`, which
+/// bypassed this module's version contract: on a host that skipped
+/// intermediate releases, the first restore would have read an unmigrated
+/// shape (and a newer-than-self store would have been written). Every writer
+/// now goes through the same open, which applies registered schema hops and
+/// refuses unsupported layouts before any statement runs.
+pub fn open_history_store(path: &Path) -> Result<Connection> {
+    SqliteProvider::new(SqliteConfig {
+        path: path.to_path_buf(),
+        history: true,
+    })
+    .connection()
+}
+
 impl SqliteProvider {
     pub fn new(mut config: SqliteConfig) -> Self {
         config.path = expand_tilde(config.path);
@@ -188,7 +205,7 @@ impl SqliteProvider {
                 self.config.path.display()
             ))
         })?;
-        let mut init_sql = String::from(
+        let init_sql = String::from(
             // `foreign_keys` is off by default and is a *per-connection* setting,
             // so without this the REFERENCES clauses on `captured_values` below
             // are documentation rather than a constraint: a tombstone could name
@@ -211,9 +228,6 @@ impl SqliteProvider {
                  value BLOB NOT NULL\
              ) STRICT;",
         );
-        if self.config.history {
-            init_sql.push_str(&history_schema());
-        }
         conn.execute_batch(&init_sql).map_err(|error| {
             operation_error(format!(
                 "failed to prepare sqlite database '{}': {error}",
@@ -221,7 +235,10 @@ impl SqliteProvider {
             ))
         })?;
         if self.config.history {
-            check_history_version(&conn)?;
+            // Hops run before `CREATE TABLE IF NOT EXISTS`. That statement is
+            // silent about a table that already exists in an older shape, so a
+            // jump must transform the old shape first.
+            prepare_history(&conn)?;
             ensure_history_objects(&mut conn).map_err(|error| {
                 operation_error(format!(
                     "failed to finish history schema on '{}': {error}",
@@ -614,24 +631,56 @@ fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-/// Refuses to open a history database that is not already at
-/// [`SCHEMA_VERSION`].
+/// First history schema that later binaries migrate forward themselves.
 ///
-/// There is deliberately no migration path. The tables are created with
-/// `CREATE TABLE IF NOT EXISTS`, which is silent about a table that already
-/// exists in an older shape, so without this check an upgraded binary would
-/// keep writing against a layout that no longer matches the code and never say
-/// so. Refusing is the whole job. If a future version needs a migration, it
-/// belongs here, branching on `user_version` *before* the schema is created.
-fn check_history_version(conn: &Connection) -> Result<()> {
+/// A database at this version, or any later version this binary registers a
+/// hop for, opens on the newest build without installing the releases in
+/// between. Version 0 without the current columns predates that contract and
+/// stays refused: those bytes were never given a hop.
+const HISTORY_EPOCH: i64 = 2;
+
+/// Append-only hops from [`HISTORY_EPOCH`] to [`SCHEMA_VERSION`].
+///
+/// Each hop advances one integer. A release that bumps [`SCHEMA_VERSION`]
+/// must add the missing hops here and in [`history_hop_sql`]. The newest
+/// binary then applies every hop, so an operator never installs the
+/// intermediate release just to migrate the store.
+const HISTORY_HOPS: &[super::schema_plan::Hop] = &[];
+
+/// Create the current history tables, applying any registered hops first.
+fn prepare_history(conn: &Connection) -> Result<()> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| operation_error(e.to_string()))?;
+
+    if version > SCHEMA_VERSION {
+        return Err(operation_error(format!(
+            "this history database was written by a newer version (schema \
+             {version}, this build understands {SCHEMA_VERSION})"
+        )));
+    }
+    if version > 0 && version < HISTORY_EPOCH {
+        return Err(operation_error(
+            "this history database predates the upgrade contract and cannot be \
+             upgraded in place. Export its secrets with a build that matches it \
+             and re-import them into a new database.",
+        ));
+    }
+    if version >= HISTORY_EPOCH && version < SCHEMA_VERSION {
+        let hops = super::schema_plan::plan_hops(version, SCHEMA_VERSION, HISTORY_HOPS)
+            .map_err(|error| operation_error(error.to_string()))?;
+        for hop in hops {
+            apply_history_hop(conn, hop)?;
+        }
+    }
+
+    conn.execute_batch(&history_schema())
         .map_err(|e| operation_error(e.to_string()))?;
 
     // A freshly created database reports 0 until it is stamped below, and is
     // already in the current shape because `history_schema()` just built it.
     // An old database also reports 0, and the difference between the two is
-    // whether the current columns are there.
+    // whether the current columns are there. That pre-epoch layout has no hop.
     if version == 0 && !has_current_shape(conn)? {
         return Err(operation_error(
             "this history database predates the current schema and cannot be \
@@ -639,16 +688,38 @@ fn check_history_version(conn: &Connection) -> Result<()> {
              and re-import them into a new database.",
         ));
     }
-    if version > SCHEMA_VERSION {
-        return Err(operation_error(format!(
-            "this history database was written by a newer version (schema \
-             {version}, this build understands {SCHEMA_VERSION})"
-        )));
-    }
-    if version < SCHEMA_VERSION {
+    if version == 0 {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| operation_error(e.to_string()))?;
     }
+    Ok(())
+}
+
+fn history_hop_sql(hop: super::schema_plan::Hop) -> Option<&'static str> {
+    match (hop.from, hop.to) {
+        _ => None,
+    }
+}
+
+/// Apply one hop and stamp its destination in the same transaction.
+///
+/// A crash before commit leaves the previous version, so the next open retries
+/// the same hop instead of skipping it.
+fn apply_history_hop(conn: &Connection, hop: super::schema_plan::Hop) -> Result<()> {
+    let sql = history_hop_sql(hop).ok_or_else(|| {
+        operation_error(format!(
+            "history schema step {} -> {} is registered but has no SQL; the file was not modified",
+            hop.from, hop.to
+        ))
+    })?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| operation_error(e.to_string()))?;
+    tx.execute_batch(sql)
+        .map_err(|e| operation_error(e.to_string()))?;
+    tx.execute_batch(&format!("PRAGMA user_version = {};", hop.to))
+        .map_err(|e| operation_error(e.to_string()))?;
+    tx.commit().map_err(|e| operation_error(e.to_string()))?;
     Ok(())
 }
 
@@ -2195,6 +2266,19 @@ mod tests {
             error.to_string().contains("CHECK"),
             "must be refused by the ordering check, got: {error}"
         );
+    }
+
+    #[test]
+    fn the_hop_registry_reaches_the_current_schema_from_the_epoch() {
+        // A release that bumps SCHEMA_VERSION without registering the hop is
+        // caught here before it ships: the registry must stay complete, or a
+        // jump would need the intermediate release that is no longer enough.
+        crate::provider::schema_plan::registry_is_complete(
+            HISTORY_EPOCH,
+            SCHEMA_VERSION,
+            HISTORY_HOPS,
+        )
+        .unwrap();
     }
 
     #[test]

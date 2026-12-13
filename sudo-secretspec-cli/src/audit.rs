@@ -662,6 +662,14 @@ fn open_connection(
 // Schema
 // ---------------------------------------------------------------------------
 
+/// On-disk schema version of this ledger.
+///
+/// Day one of the skip-version upgrade contract: an unstamped ledger with the
+/// current columns is stamped on its first open by a versioned build; one
+/// whose columns differ predates the contract and is refused rather than
+/// stamped; a newer stamp is refused outright.
+const SCHEMA_VERSION: i64 = 1;
+
 fn ensure_schema(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS events (\
@@ -685,6 +693,31 @@ fn ensure_schema(conn: &Connection) -> Result<(), AuditError> {
            event_hash TEXT   NOT NULL\
          ) STRICT;",
     )?;
+    crate::store_version::stamp_schema_version(
+        conn,
+        "the audit ledger",
+        SCHEMA_VERSION,
+        &[
+            (
+                "events",
+                &[
+                    "sequence",
+                    "timestamp_ns",
+                    "transaction_id",
+                    "phase",
+                    "operation",
+                    "actor",
+                    "client",
+                    "reason_sha256",
+                    "names_json",
+                    "previous_hash",
+                    "event_hash",
+                ],
+            ),
+            ("head", &["singleton", "sequence", "event_hash"]),
+        ],
+    )
+    .map_err(AuditError::Denied)?;
     Ok(())
 }
 
