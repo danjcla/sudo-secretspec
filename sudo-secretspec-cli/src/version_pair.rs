@@ -88,29 +88,13 @@ pub enum StagedProbe {
 /// the *operator* may execute — and parse one strict release line through
 /// [`parse_version`], not a loose last word.
 ///
-/// The guard the doctor model lacks: as root, a candidate whose resolved
-/// directory chain is operator-writable is refused outright rather than
-/// executed. Executing operator-writable code as root is the exact line
-/// `drift`'s media candidates exist to keep. Unprivileged calls are the
-/// intended use and are never refused for ownership.
+/// An elevated process never probes an unpinned staged path. The
+/// authenticated installer is invoked from the media selected by the caller.
 pub fn probe_staged_media(path: &Path) -> StagedProbe {
     if unsafe { libc::geteuid() } == 0 {
-        match executable_as_root(path) {
-            Ok(true) => {}
-            Ok(false) => {
-                return StagedProbe::Refused(format!(
-                    "refusing to execute {} as root: its directory chain is operator-writable; \
-                     run `sudo-secretspec upgrade` unprivileged",
-                    path.display()
-                ));
-            }
-            Err(error) => {
-                return StagedProbe::Refused(format!(
-                    "cannot verify the directory chain of {}: {error}",
-                    path.display()
-                ));
-            }
-        }
+        return StagedProbe::Refused(
+            "cannot probe staged media as root; run `sudo-secretspec upgrade` unprivileged".into(),
+        );
     }
     let Ok(out) = Command::new(path)
         .env_clear()
@@ -128,23 +112,6 @@ pub fn probe_staged_media(path: &Path) -> StagedProbe {
         Some(version) => StagedProbe::Version(version),
         None => StagedProbe::NotStaged,
     }
-}
-
-/// True when every directory from the canonicalized `path` to the root is
-/// owned by root and not group- or world-writable: safe for root to execute.
-///
-/// Canonicalization first, so probing through a symlink (the Homebrew opt
-/// link) judges the real keg location rather than the link.
-fn executable_as_root(path: &Path) -> Result<bool, std::io::Error> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let real = path.canonicalize()?;
-    for ancestor in real.ancestors() {
-        let meta = std::fs::metadata(ancestor)?;
-        if meta.uid() != 0 || meta.permissions().mode() & 0o022 != 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 pub fn installed_client_version() -> Option<String> {
@@ -265,24 +232,6 @@ mod tests {
     }
 
     #[test]
-    fn the_root_execution_guard_judges_the_real_directory_chain() {
-        use std::os::unix::fs::PermissionsExt;
-        // Root-owned, chain-clean: /usr/bin qualifies.
-        assert!(executable_as_root(Path::new("/usr/bin")).unwrap());
-        // An operator-owned fixture: refused.
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(
-            !executable_as_root(&tmp.path().join("anywhere")).unwrap_or(false)
-                || executable_as_root(tmp.path()).unwrap() == false
-        );
-        assert!(!executable_as_root(tmp.path()).unwrap());
-        // A group-writable directory is operator-writable too.
-        let open = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(!executable_as_root(open.path()).unwrap());
-    }
-
-    #[test]
     fn staged_media_is_probed_unprivileged_while_the_installed_probe_stays_strict() {
         // The wiring this test pins: the same file must be discoverable by the
         // staged-media probe and invisible to the installed-boundary probe,
@@ -297,6 +246,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(matches!(
+                probe_staged_media(&fixture),
+                StagedProbe::Refused(_)
+            ));
+            return;
+        }
         assert_eq!(
             probe_staged_media(&fixture),
             StagedProbe::Version("9.9.9-sudo.1".into())

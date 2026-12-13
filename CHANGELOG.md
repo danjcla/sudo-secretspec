@@ -12,21 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reject a missing or unsupported project revision before installing a broker
   declaration.
 
-- `sudo-secretspec upgrade` activates the boundary from the package the
-  package manager already staged: the newest package copy runs `install`,
-  after refusing a downgrade, an unverifiable boundary, or a boundary absent
-  entirely, and the installed stores refuse unsupported versions before any
-  persistent pragma or schema change. The advertised skip-version guarantee
-  waits for the remaining pieces: a compatibility preflight of the installed
-  stores before binaries swap, a crash-safe install journal with an immutable
-  rollback baseline, and a rollback schema guard. Until those land, this
-  release ships the per-store migration primitives, not the end-to-end
-  promise. NixOS keeps its declarative rebuild path.
-
-- History store schema changes now travel as an append-only step registry:
-  a skipped release no longer leaves an unmigrated store behind, and a
-  missing step refuses with the file untouched instead of silently stamping
-  over a shape this build does not understand.
+- `sudo-secretspec upgrade` selects staged media for an authenticated upgrade
+  of an existing boundary. The installer verifies the recorded release again
+  under the lifecycle lock before replacing files. NixOS continues to use its
+  declarative rebuild path.
+- Add an append-only schema migration registry for history stores. The registry
+  currently marks the existing schema, with no migrations to apply. End-to-end
+  skip-version upgrades still require compatibility checks before activation,
+  a crash-safe install journal with a durable rollback baseline, and rollback
+  schema checks.
 
 - The broker's restore and destroy verbs open `secrets.db` through the same
   checked path as the provider, refusing an unsupported or newer-than-self

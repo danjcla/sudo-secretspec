@@ -205,11 +205,21 @@ impl SqliteProvider {
                 self.config.path.display()
             ))
         })?;
-        // The version gate runs BEFORE any persistent PRAGMA or DDL: an
-        // unsupported store — newer than this build, or a pre-epoch shape with
-        // no hop — is refused with its bytes untouched. `journal_mode` is a
-        // persistent property of the file, so it must not precede the gate.
-        if self.config.history {
+        // Set connection-level protections before any migration. Keep the
+        // persistent journal mode change behind the schema gate.
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;\
+             PRAGMA secure_delete=ON;\
+             PRAGMA synchronous=FULL;\
+             PRAGMA trusted_schema=OFF;",
+        )
+        .map_err(|error| {
+            operation_error(format!(
+                "failed to configure sqlite database '{}': {error}",
+                self.config.path.display()
+            ))
+        })?;
+        if self.config.history && history_version(&conn)? != SCHEMA_VERSION {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| {
@@ -218,53 +228,26 @@ impl SqliteProvider {
                         self.config.path.display()
                     ))
                 })?;
-            let result = prepare_history_tx(&tx);
-            match result {
-                Ok(()) => {
-                    tx.commit().map_err(|error| {
-                        operation_error(format!(
-                            "failed to commit history schema on '{}': {error}",
-                            self.config.path.display()
-                        ))
-                    })?;
-                }
-                Err(error) => {
-                    // Roll back so the refusal leaves the store byte-identical.
-                    let _ = tx.rollback();
-                    return Err(error);
-                }
-            }
+            prepare_history_tx(&tx)?;
+            tx.commit().map_err(|error| {
+                operation_error(format!(
+                    "failed to commit history schema on '{}': {error}",
+                    self.config.path.display()
+                ))
+            })?;
         }
 
-        let init_sql = String::from(
-            // `foreign_keys` is off by default and is a *per-connection* setting,
-            // so without this the REFERENCES clauses on `captured_values` below
-            // are documentation rather than a constraint: a tombstone could name
-            // a `destroyed_by` sequence no entry has. Every connection this
-            // provider hands out comes through here, which is what makes one
-            // line sufficient.
-            // `secure_delete` is also per-connection and off in most builds of
-            // the library. Without it SQLite unlinks a deleted row from the
-            // b-tree but leaves its bytes on the freed page, so `delete` leaves
-            // the plaintext value recoverable by reading the file. Setting it
-            // here makes freed content zeroed on the way out. It is not
-            // retroactive: residue already on freelist pages needs a `VACUUM`.
-            "PRAGMA foreign_keys=ON;\
-             PRAGMA secure_delete=ON;\
-             PRAGMA journal_mode=DELETE;\
-             PRAGMA synchronous=FULL;\
-             PRAGMA trusted_schema=OFF;\
-             CREATE TABLE IF NOT EXISTS secrets (\
-                 item TEXT PRIMARY KEY,\
-                 value BLOB NOT NULL\
-             ) STRICT;",
-        );
-        conn.execute_batch(&init_sql).map_err(|error| {
-            operation_error(format!(
-                "failed to prepare sqlite database '{}': {error}",
-                self.config.path.display()
-            ))
-        })?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE;")
+            .map_err(|error| {
+                operation_error(format!(
+                    "failed to set sqlite journal mode on '{}': {error}",
+                    self.config.path.display()
+                ))
+            })?;
+        if !self.config.history {
+            conn.execute_batch(CREATE_LIVE_VALUES)
+                .map_err(|error| operation_error(error.to_string()))?;
+        }
         if self.config.history {
             // Idempotent repair on top of the gate: the gate created or
             // validated the schema in its own transaction, which is what
@@ -698,10 +681,21 @@ const HISTORY_HOPS: &[super::schema_plan::Hop] = &[];
 ///   and applying.
 /// * Every planned hop's implementation is checked before any of them runs.
 /// * The shape validation that justifies a stamp commits with it.
+const CREATE_LIVE_VALUES: &str = "CREATE TABLE IF NOT EXISTS secrets (
+    item TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+) STRICT;";
+
+fn history_version(conn: &Connection) -> Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| operation_error(error.to_string()))
+}
+
 fn prepare_history_tx(tx: &Connection) -> Result<()> {
-    let version: i64 = tx
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|e| operation_error(e.to_string()))?;
+    let version = history_version(tx)?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
 
     if version > SCHEMA_VERSION {
         return Err(operation_error(format!(
@@ -717,7 +711,6 @@ fn prepare_history_tx(tx: &Connection) -> Result<()> {
         ));
     }
 
-    let mut version = version;
     if version == 0 {
         // Version 0 is both "fresh" and "pre-versioning". The refused shape is
         // a `captured_values` table that predates the history contract (no
@@ -740,18 +733,13 @@ fn prepare_history_tx(tx: &Connection) -> Result<()> {
                  and re-import them into a new database.",
             ));
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS secrets (\
-             item TEXT PRIMARY KEY,\
-             value BLOB NOT NULL\
-         ) STRICT;",
-        )
-        .map_err(|e| operation_error(e.to_string()))?;
+        tx.execute_batch(CREATE_LIVE_VALUES)
+            .map_err(|error| operation_error(error.to_string()))?;
         tx.execute_batch(&history_schema())
-            .map_err(|e| operation_error(e.to_string()))?;
+            .map_err(|error| operation_error(error.to_string()))?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(|e| operation_error(e.to_string()))?;
-        version = SCHEMA_VERSION;
+            .map_err(|error| operation_error(error.to_string()))?;
+        return Ok(());
     }
 
     // Plan from the live stamp under the writer lock, and check every planned

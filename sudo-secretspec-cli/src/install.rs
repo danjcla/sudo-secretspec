@@ -128,14 +128,17 @@ pub fn validate_upgrade_boundary(config_path: &Path) -> Result<(), InstallError>
                 .into(),
         ));
     };
-    if version_pair::is_older_release(version_pair::VERSION, &previous) == Some(true) {
-        return Err(InstallError::Denied(format!(
+    match version_pair::is_older_release(version_pair::VERSION, &previous) {
+        Some(false) => Ok(()),
+        Some(true) => Err(InstallError::Denied(format!(
             "refusing to downgrade the installed boundary from {previous} to {}; the staged \
              package is older than the installed boundary",
             version_pair::VERSION
-        )));
+        ))),
+        None => Err(InstallError::Denied(
+            "cannot compare the staged and installed releases".into(),
+        )),
     }
-    Ok(())
 }
 
 /// Every absolute path the installer owns, with the mode it must be installed
@@ -1588,6 +1591,8 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
     // artifact writes run under: the unprivileged preflight cannot be raced
     // past this one.
     if req.upgrade_guard {
+        crate::config::protect_shared_path(Path::new(CONFIG_PATH))
+            .map_err(|error| InstallError::Denied(error.to_string()))?;
         validate_upgrade_boundary(Path::new(CONFIG_PATH))?;
     }
     let declaration_guard = crate::declarations::lifecycle_vault_guard()?;
@@ -2831,6 +2836,10 @@ mod tests {
             error.to_string().contains("refusing to downgrade"),
             "{error}"
         );
+
+        fs::write(&config, stamped("unrecognized")).unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(error.to_string().contains("cannot compare"), "{error}");
 
         // Older recorded release: accepted.
         fs::write(&config, stamped("0.19.1-sudo.1")).unwrap();

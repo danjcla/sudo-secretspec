@@ -3,8 +3,8 @@
 //! `upgrade` is the stable operator command from the release that introduces
 //! upgrade contract 1. It does not install intermediate releases. The package
 //! manager may replace several versions at once; this command then runs
-//! `install` from that package, and each store applies every registered schema
-//! hop itself.
+//! the authenticated installer from that package. Store migration and
+//! rollback have their own compatibility checks.
 //!
 //! Two trust rules shape this module. Discovery of staged media is
 //! unprivileged on purpose (the Homebrew prefix is operator-writable) and
@@ -64,8 +64,10 @@ pub enum Boundary {
 /// installed broker: the stamp in the root-owned config is the honest record
 /// (`install.rs` reads it the same way).
 pub fn boundary_state(config_path: &Path) -> Boundary {
-    let Ok(meta) = std::fs::metadata(config_path) else {
-        return Boundary::Absent;
+    let meta = match std::fs::symlink_metadata(config_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Boundary::Absent,
+        Err(_) => return Boundary::Unverifiable,
     };
     if !meta.is_file() {
         return Boundary::Unverifiable;
@@ -75,10 +77,12 @@ pub fn boundary_state(config_path: &Path) -> Boundary {
     };
     match crate::config::Config::parse(&content) {
         Ok(config) => match config.version {
-            Some(version) => Boundary::At(version),
+            Some(version) if version_pair::is_older_release(&version, &version).is_some() => {
+                Boundary::At(version)
+            }
             // A config that parses but predates the version stamp: the
             // boundary exists and its release cannot be verified here.
-            None => Boundary::Unverifiable,
+            _ => Boundary::Unverifiable,
         },
         Err(_) => Boundary::Unverifiable,
     }
@@ -119,7 +123,8 @@ pub fn choose(
                     .into(),
             );
         }
-        Boundary::At(_) => {}
+        Boundary::At(version) if version_pair::is_older_release(version, version).is_some() => {}
+        Boundary::At(_) => return Err("cannot verify the release of the installed boundary".into()),
     }
 
     // Which release would activate: this process itself, when it is the
@@ -169,11 +174,15 @@ pub fn choose(
         );
     };
     if let Boundary::At(installed) = boundary {
-        if version_pair::is_older_release(&version, installed) == Some(true) {
-            return Err(format!(
-                "refusing to downgrade the installed boundary from {installed} to {version}; \
-                 the staged package is older than the installed boundary"
-            ));
+        match version_pair::is_older_release(&version, installed) {
+            Some(false) => {}
+            Some(true) => {
+                return Err(format!(
+                    "refusing to downgrade the installed boundary from {installed} to {version}; \
+                     the staged package is older than the installed boundary"
+                ));
+            }
+            None => return Err("cannot compare the staged and installed releases".into()),
         }
     }
     if current_is_media {
@@ -235,9 +244,7 @@ pub fn candidate_paths(host: Host) -> Vec<PathBuf> {
 
 /// Probe each candidate through the unprivileged staged-media path.
 ///
-/// A candidate that is not usable media is skipped; a refusal (as root, over
-/// an operator-writable prefix) aborts the whole upgrade rather than being
-/// silently skipped.
+/// Unusable media are skipped. An elevated attempt to probe aborts discovery.
 pub fn probed_candidates(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, String> {
     let mut found = Vec::new();
     for path in paths {
@@ -250,7 +257,7 @@ pub fn probed_candidates(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, St
     Ok(found)
 }
 
-/// Re-exec the package copy, or return when this process should run `install`.
+/// Re-exec the package's upgrade command, or run its installer in this process.
 ///
 /// `exec` does not return on success. The `Result` is the failure to classify
 /// the boundary or the package (downgrade, unverifiable, absent), or the
@@ -262,15 +269,23 @@ pub fn reexec_or_activate() -> Result<(), String> {
     let paths = candidate_paths(platform::host());
     let current_is_media = invoked_from_media(&current, &installed_client, &paths);
     let boundary = boundary_state(Path::new(platform::CONFIG_PATH));
+    let candidates = if current_is_media {
+        Vec::new()
+    } else {
+        if unsafe { libc::geteuid() } == 0 {
+            return Err("run `sudo-secretspec upgrade` unprivileged to select staged media".into());
+        }
+        probed_candidates(&paths)?
+    };
     match choose(
         current_is_media,
         version_pair::VERSION,
         &boundary,
-        &probed_candidates(&paths)?,
+        &candidates,
     )? {
         Choice::ActivateHere => Ok(()),
         Choice::Reexec(path) => {
-            let error = Command::new(path).arg("install").exec();
+            let error = Command::new(path).arg("upgrade").exec();
             Err(format!("cannot run the package installer: {error}"))
         }
     }
@@ -377,6 +392,19 @@ mod tests {
 
     #[test]
     fn an_unknown_boundary_version_refuses_distinctly_from_an_absent_one() {
+        let unknown = at("unknown");
+        let candidates = [pair("/opt/staged", version_pair::VERSION)];
+        for current_is_media in [false, true] {
+            let error = choose(
+                current_is_media,
+                version_pair::VERSION,
+                &unknown,
+                &candidates,
+            )
+            .unwrap_err();
+            assert!(error.contains("cannot verify the release"), "{error}");
+        }
+
         let error = choose(true, version_pair::VERSION, &Boundary::Unverifiable, &[]).unwrap_err();
         assert!(error.contains("cannot verify the release"), "{error}");
         assert!(error.contains("doctor"));

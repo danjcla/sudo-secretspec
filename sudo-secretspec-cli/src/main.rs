@@ -173,10 +173,8 @@ enum Cmd {
     },
     /// Activate the boundary from the package already installed on this machine.
     ///
-    /// One command covers a jump across any number of releases. The package
-    /// manager may skip intermediate versions; this runs `install` from the
-    /// newest package copy, and that copy applies every registered schema hop.
-    /// It does not downgrade. On NixOS, change the module and rebuild instead.
+    /// Run the staged release's authenticated installer for the existing
+    /// boundary. On NixOS, change the module and rebuild instead.
     ///
     /// Typical short form, after the package is installed or upgraded:
     ///   sudo-secretspec upgrade
@@ -217,6 +215,9 @@ enum Cmd {
         /// Never prompt; fail if required values cannot be defaulted.
         #[arg(long)]
         non_interactive: bool,
+        /// Carry the upgrade checks across the authenticated installer handoff.
+        #[arg(long, hide = true)]
+        upgrade_guard: bool,
     },
     /// Remove the privileged boundary this installer owns.
     ///
@@ -509,19 +510,24 @@ fn main() {
             operator,
             profile,
             non_interactive,
-        } => run_install(
-            sudo_secretspec_cli::install::InstallRequest::from_cli(
+            upgrade_guard,
+        } => {
+            let mut req = sudo_secretspec_cli::install::InstallRequest::from_cli(
                 declarations,
                 dry_run,
                 adopt_existing,
-            ),
-            vault,
-            service_user,
-            service_group,
-            operator,
-            profile,
-            non_interactive,
-        ),
+            );
+            req.upgrade_guard = upgrade_guard;
+            run_install(
+                req,
+                vault,
+                service_user,
+                service_group,
+                operator,
+                profile,
+                non_interactive,
+            );
+        }
         Cmd::Uninstall {
             dry_run,
             purge_vault,
@@ -951,6 +957,9 @@ fn run_install(
     if unsafe { libc::geteuid() } != 0 {
         let mut cmd = authenticated_sudo();
         cmd.arg(self_exe()).arg("install");
+        if req.upgrade_guard {
+            cmd.arg("--upgrade-guard");
+        }
         if let Some(decl) = &req.declarations {
             cmd.arg("--declarations").arg(decl);
         }
@@ -2023,6 +2032,26 @@ mod tests {
     const OLD_BROKER_STDERR: &str = "error: unexpected argument '--reason-sha256' found\n\n  \
          tip: a similar argument exists: '--reason'\n\nUsage: sudo-secretspec __broker \
          <OPERATION>\n\nFor more information, try '--help'.\n";
+
+    #[test]
+    fn the_authenticated_install_can_carry_the_upgrade_guard() {
+        for args in [
+            vec!["sudo-secretspec", "install", "--non-interactive"],
+            vec![
+                "sudo-secretspec",
+                "install",
+                "--non-interactive",
+                "--upgrade-guard",
+            ],
+        ] {
+            let expected = args.contains(&"--upgrade-guard");
+            let parsed = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                parsed.cmd,
+                Cmd::Install { upgrade_guard, .. } if upgrade_guard == expected
+            ));
+        }
+    }
 
     #[test]
     fn an_older_broker_rejecting_the_digest_flag_gets_the_upgrade_hint() {
