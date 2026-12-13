@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 pub mod enrollment;
 pub mod payload;
+pub mod storage;
 
 // Version tags domain-separate our Ed25519 signatures from other uses.
 const MAGIC: &[u8; 8] = b"SSVRPL\0\x01";
