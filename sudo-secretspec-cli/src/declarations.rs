@@ -65,16 +65,24 @@ fn refuse_pending() -> io::Result<()> {
 pub(crate) fn lifecycle_guard() -> io::Result<Option<File>> {
     let vault = config::single_pool_vault().map_err(io::Error::other)?;
     refuse_pending()?;
-    match vault {
-        Some(vault) => match boundary_guard(&vault, true, false) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                refuse_pending()?;
-                Ok(None)
-            }
-            result => result,
+    let lock = match vault.as_deref() {
+        Some(vault) => match boundary_guard(vault, true, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            result => result?,
         },
-        None => Ok(None),
+        None => None,
+    };
+    verify_vault_route(vault.as_deref())?;
+    refuse_pending()?;
+    Ok(lock)
+}
+
+fn verify_vault_route(expected: Option<&Path>) -> io::Result<()> {
+    let current = config::single_pool_vault().map_err(io::Error::other)?;
+    if current.as_deref() != expected {
+        return Err(denied("installed declaration boundary changed"));
     }
+    Ok(())
 }
 
 /// Hold the incoming vault before an install or rollback publishes its route.
@@ -588,13 +596,7 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<()> {
         .ok_or_else(|| denied("installed declaration boundary is unavailable"))?;
     let _guard = boundary_guard(&initial_vault, true, reviewed.is_none())?
         .ok_or_else(|| denied("installed declaration boundary is unavailable"))?;
-    if config::single_pool_vault()
-        .map_err(io::Error::other)?
-        .as_ref()
-        != Some(&initial_vault)
-    {
-        return Err(denied("installed declaration boundary changed"));
-    }
+    verify_vault_route(Some(&initial_vault))?;
     if std::env::current_exe()?.canonicalize()? != client.canonicalize()?
         || crate::version_pair::installed_version(client).as_deref()
             != Some(crate::version_pair::VERSION)
