@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2026 Freedom Included / Daniel Joseph Barnhart Clark
 # SPDX-License-Identifier: Apache-2.0
-# Vendored from https://github.com/frdminc/ci-offload/blob/130edef305baa82918f8a483a8ae8f27c059be6b/scripts/github-ci-run
-# Modified for sudo-secretspec: require a working timeout, select GNU text
-# tools on macOS, and retain the ci/base PyYAML bootstrap.
+# Vendored from https://github.com/frdminc/ci-offload/blob/0f568d508e53eb19bf778dfead4c58939b42d638/scripts/github-ci-run
+# Modified for sudo-secretspec: require a working timeout and select GNU
+# text tools on macOS.
 # github-ci-run — overlay ci/base onto REF and push ci/run/<slug> to GitHub.
 #
 #   scripts/github-ci-run [--no-wait] [REF]
@@ -127,7 +127,8 @@ fi
 mkdir -p "$GIT_WORK_TREE/.github/workflows"
 (
   cd "$GIT_WORK_TREE"
-  # Keep inactive workflow files when PyYAML is available through uv.
+  # PyYAML decides which workflows would fire on a ci/run push; without it every
+  # non-CI workflow is deleted. Borrow it through uv when the interpreter lacks it.
   if python3 -c 'import yaml' 2>/dev/null; then
     py=(python3)
   elif command -v uv >/dev/null 2>&1; then
