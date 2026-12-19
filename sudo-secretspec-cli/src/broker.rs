@@ -99,6 +99,14 @@ pub(crate) struct Broker {
 
     #[arg(long)]
     pub(crate) all: bool,
+
+    /// Emit JSON metadata instead of plain text (history only).
+    #[arg(long)]
+    pub(crate) json: bool,
+
+    /// Show at most the N most recent entries (history only).
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +147,14 @@ pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
     }
     if broker.scope.is_some() && broker.operation != "source-export" {
         eprintln!("broker: --scope is only supported for source-export");
+        return Err(2);
+    }
+    if broker.json && broker.operation != "history" {
+        eprintln!("broker: --json is only supported for history");
+        return Err(2);
+    }
+    if broker.limit.is_some() && broker.operation != "history" {
+        eprintln!("broker: --limit is only supported for history");
         return Err(2);
     }
     if crate::platform::host() != crate::platform::Host::NixOs
@@ -191,7 +207,8 @@ fn parse_argv(raw: &[OsString]) -> Result<Broker, String> {
 /// before parsing an operation that is not first, and a first argument (also the
 /// one after a pool selector) that is missing, positional or a single-dash
 /// option. `audit-verify` takes nothing but a pool selector: its policy line has
-/// no wildcard.
+/// no wildcard. `history` may also have no flags left once the version frame is
+/// removed, while still rejecting positional or single-dash arguments.
 fn check_argv_shape(raw: &[OsString]) -> Result<(), &'static str> {
     let long =
         |arg: Option<&OsString>| arg.is_some_and(|a| a.as_encoded_bytes().starts_with(b"--"));
@@ -208,6 +225,9 @@ fn check_argv_shape(raw: &[OsString]) -> Result<(), &'static str> {
             3 if pooled => Ok(()),
             _ => Err("audit-verify takes only --pool <name>"),
         };
+    }
+    if operation == "history" && (raw.len() == 1 || (pooled && raw.len() == 3)) {
+        return Ok(());
     }
     if !long(raw.get(1)) || (pooled && !long(raw.get(3))) {
         return Err("the first argument after the operation must be a --option");
@@ -765,6 +785,7 @@ fn run(broker: &Broker) -> Result<(), i32> {
     require_service_user(service_uid)?;
     match broker.operation.as_str() {
         "audit-verify" => run_audit_verify(&cfg, service_uid),
+        "history" => run_history(&cfg, service_uid, broker),
         op if SOURCE_OPS.contains(&op) => {
             require_boundary(&cfg, service_uid)?;
             let declaration_guard = crate::declarations::boundary_guard(
@@ -992,6 +1013,38 @@ fn run_audit_verify(cfg: &Config, expected_uid: u32) -> Result<(), i32> {
             Err(1)
         }
     }
+}
+
+fn run_history(cfg: &Config, expected_uid: u32, broker: &Broker) -> Result<(), i32> {
+    if let Some(name) = broker.name.as_deref()
+        && !crate::history::is_valid_secret_name(name)
+    {
+        eprintln!("history: invalid secret name");
+        return Err(2);
+    }
+    require_boundary(cfg, expected_uid)?;
+    let output = match broker.name.as_deref() {
+        Some(name) => {
+            let entries =
+                crate::history::list_secret_revisions(&cfg.vault, name, Some(expected_uid))
+                    .map_err(|e| {
+                        eprintln!("history failed: {e}");
+                        1
+                    })?;
+            let entries = crate::history::apply_limit(entries, broker.limit);
+            crate::history::format_secret_history(name, &entries, broker.json)
+        }
+        None => {
+            let entries = crate::history::list(&cfg.vault, Some(expected_uid)).map_err(|e| {
+                eprintln!("history failed: {e}");
+                1
+            })?;
+            let entries = crate::history::apply_limit(entries, broker.limit);
+            crate::history::format_manifest_history(&entries, broker.json)
+        }
+    };
+    print!("{output}");
+    Ok(())
 }
 
 /// The runtime manifest with one declaration added, revalidated as a whole.
@@ -2612,6 +2665,56 @@ secrets = ["BETA"]
     }
 
     #[test]
+    fn history_accepts_optional_metadata_flags_and_rejects_positionals() {
+        assert!(!SOURCE_OPS.contains(&"history"));
+        assert!(parses(&["history"]));
+        assert!(parses(&["history", "--pool", "blue"]));
+        assert!(parses(&["history", "--name", "API_KEY"]));
+        assert!(parses(&["history", "--json", "--limit", "5"]));
+        assert!(parses(&[
+            "history", "--pool", "blue", "--name", "API_KEY", "--json", "--limit", "5"
+        ]));
+        assert!(!parses(&["history", "API_KEY"]));
+        assert!(!parses(&["history", "-j"]));
+        assert!(!parses(&["history", "--pool", "blue", "API_KEY"]));
+        assert!(!parses(&["--pool", "blue", "history"]));
+
+        let frame = version_pair::request_version_arguments();
+        let valid: Vec<OsString> = ["history", "--pool", "blue", frame[0], frame[1]]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let parsed = parse_argv(&versioned_arguments(&valid).unwrap()).unwrap();
+        assert_eq!(parsed.operation, "history");
+        assert_eq!(parsed.pool.as_deref(), Some("blue"));
+        assert!(!parsed.json);
+        assert_eq!(parsed.limit, None);
+
+        let with_flags: Vec<OsString> = [
+            "history", frame[0], frame[1], "--name", "API_KEY", "--json", "--limit", "3",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        let parsed = parse_argv(&versioned_arguments(&with_flags).unwrap()).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("API_KEY"));
+        assert!(parsed.json);
+        assert_eq!(parsed.limit, Some(3));
+
+        // Non-history operations reject --json and --limit in dispatch before reading config.
+        let bad_json: Vec<OsString> = ["source-check", frame[0], frame[1], "--json"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(dispatch(&bad_json), Err(2));
+        let bad_limit: Vec<OsString> = ["source-check", frame[0], frame[1], "--limit", "1"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(dispatch(&bad_limit), Err(2));
+    }
+
+    #[test]
     fn a_versioned_request_validates_before_parsing_the_operation() {
         let frame = version_pair::request_version_arguments();
         let valid: Vec<OsString> = ["audit-verify", "--pool", "blue", frame[0], frame[1]]
@@ -2650,6 +2753,8 @@ secrets = ["BETA"]
             to: None,
             force: false,
             all: false,
+            json: false,
+            limit: None,
         }
     }
 
