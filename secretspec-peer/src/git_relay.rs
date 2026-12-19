@@ -11,10 +11,59 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Parse `git:<url-or-path>` into the URL/path portion.
+///
+/// Rejects bare `git://` daemon URLs (which would otherwise lose the scheme),
+/// empty targets, leading `-` option injection, control characters,
+/// `<helper>::` remote-helper syntax (e.g. `ext::`, `fd::`), and shell
+/// command/quote injection characters.
 pub fn parse_git_relay(uri: &str) -> Result<&str> {
-    uri.strip_prefix("git:")
+    if uri.starts_with("git://") {
+        return Err(Error::msg(
+            "unsupported git:// scheme; use git:<url-or-path> or a bare git@<host>:<path>, ssh://, https://, or http:// remote",
+        ));
+    }
+    let remote = uri
+        .strip_prefix("git:")
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::msg("git relay URI must look like git:<url-or-path>"))
+        .ok_or_else(|| Error::msg("git relay URI must look like git:<url-or-path>"))?;
+    validate_git_remote(remote)
+}
+
+pub(crate) fn validate_git_remote(remote: &str) -> Result<&str> {
+    if remote.is_empty() {
+        return Err(Error::msg("git relay URI must look like git:<url-or-path>"));
+    }
+    if remote.starts_with('-') {
+        return Err(Error::msg("git relay remote must not start with '-'"));
+    }
+    if remote.chars().any(char::is_control) {
+        return Err(Error::msg(
+            "git relay remote must not contain control characters",
+        ));
+    }
+    if has_remote_helper_prefix(remote) {
+        return Err(Error::msg(
+            "git relay remote must not use '<helper>::' remote-helper syntax",
+        ));
+    }
+    if remote
+        .chars()
+        .any(|c| matches!(c, '`' | '$' | ';' | '|' | '<' | '>' | '\\' | '\'' | '"'))
+    {
+        return Err(Error::msg(
+            "git relay remote must not contain shell metacharacters",
+        ));
+    }
+    Ok(remote)
+}
+
+fn has_remote_helper_prefix(s: &str) -> bool {
+    let Some((prefix, _)) = s.split_once("::") else {
+        return false;
+    };
+    let mut chars = prefix.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// Git variables that must not leak from the caller into relay subprocesses.
@@ -89,6 +138,7 @@ fn abort_rebase_if_needed(work: &Path) {
 
 /// Ensure `work` is a git checkout of `remote` (clone or fetch+rebase).
 pub fn prepare_worktree(remote: &str, work: &Path) -> Result<()> {
+    let remote = validate_git_remote(remote)?;
     if work.join(".git").exists() || work.join(".git").is_file() {
         run_git(work, &["remote", "set-url", "origin", remote])?;
         run_git(work, &["fetch", "--prune", "origin"])?;
@@ -109,7 +159,7 @@ pub fn prepare_worktree(remote: &str, work: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let mut cmd = git_command();
-    cmd.args(["clone", "--quiet", remote]).arg(work);
+    cmd.args(["clone", "--quiet", "--", remote]).arg(work);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -243,6 +293,72 @@ mod tests {
         assert!(dir.path().join(".git").exists());
         unsafe {
             std::env::remove_var("GIT_DIR");
+        }
+    }
+
+    #[test]
+    fn parse_git_relay_validates_explicit_remotes() {
+        assert_eq!(
+            parse_git_relay("git:git@github.com:org/repo.git").unwrap(),
+            "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            parse_git_relay("git:/path/to/local/clone").unwrap(),
+            "/path/to/local/clone"
+        );
+        assert_eq!(
+            parse_git_relay("git:ssh://[::1]:2222/org/repo.git").unwrap(),
+            "ssh://[::1]:2222/org/repo.git"
+        );
+        assert_eq!(
+            parse_git_relay("git:file:///tmp/repo.git").unwrap(),
+            "file:///tmp/repo.git"
+        );
+        assert_eq!(
+            parse_git_relay("git:git@github.com:org/repo::name.git").unwrap(),
+            "git@github.com:org/repo::name.git"
+        );
+
+        for bad in [
+            "git:",
+            "git://github.com/org/repo.git",
+            "git:-u/bin/sh",
+            "git:--upload-pack=sh",
+            "git:ext::sh -c id",
+            "git:EXT::sh -c id",
+            "git:fd::3",
+            "git:my-helper.v1+2::addr",
+            "git:git@github.com:org/repo.git\nfoo",
+            "git:git@github.com:org/repo.git\tfoo",
+            "git:git@github.com:org/repo.git\0",
+            "git:git@github.com:org/repo.git;id",
+            "git:git@github.com:org/$(id).git",
+            "git:git@github.com:org/`id`.git",
+            "git:https://github.com/org/repo.git|cat",
+        ] {
+            assert!(
+                parse_git_relay(bad).is_err(),
+                "expected parse_git_relay to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_worktree_rejects_unsafe_remote_before_spawning_git() {
+        let dir = tempdir().unwrap();
+        let work = dir.path().join("worktree");
+        for bad in [
+            "--upload-pack=sh",
+            "-u/bin/sh",
+            "ext::sh -c id",
+            "git@github.com:org/repo.git\nfoo",
+            "git@github.com:org/repo.git;id",
+        ] {
+            assert!(
+                prepare_worktree(bad, &work).is_err(),
+                "expected prepare_worktree to reject {bad:?}"
+            );
+            assert!(!work.exists(), "worktree must not be created for {bad:?}");
         }
     }
 }
