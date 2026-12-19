@@ -1900,3 +1900,399 @@ mod callbacks {
         server.await.unwrap().unwrap();
     }
 }
+
+mod permit_release_regression {
+    use super::*;
+    use tokio::sync::{Notify, Semaphore};
+
+    struct DelayedFinish {
+        finish_entered: Arc<Notify>,
+        finish_release: Arc<Notify>,
+        target_id: u64,
+    }
+
+    #[async_trait]
+    impl ApplicationHandler for DelayedFinish {
+        fn protocol(&self) -> &'static str {
+            "secretspec.resolver"
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            vec!["resolver.get".into()]
+        }
+
+        async fn initialize(
+            &self,
+            _context: &RequestContext,
+            application: Value,
+        ) -> RpcResult<Value> {
+            Ok(application)
+        }
+
+        async fn call(
+            &self,
+            _context: RequestContext,
+            _method: &str,
+            params: Value,
+        ) -> RpcResult<Value> {
+            Ok(params)
+        }
+
+        async fn request_finished(&self, request_id: secretspec_ipc::RequestId, committed: bool) {
+            if committed && request_id.get() == self.target_id {
+                self.finish_entered.notify_one();
+                self.finish_release.notified().await;
+            }
+        }
+    }
+
+    struct GatedHandler {
+        started: Arc<Semaphore>,
+        proceed: Arc<Semaphore>,
+        finished: Arc<Semaphore>,
+    }
+
+    #[async_trait]
+    impl ApplicationHandler for GatedHandler {
+        fn protocol(&self) -> &'static str {
+            "secretspec.resolver"
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            vec!["resolver.get".into()]
+        }
+
+        async fn initialize(
+            &self,
+            _context: &RequestContext,
+            application: Value,
+        ) -> RpcResult<Value> {
+            Ok(application)
+        }
+
+        async fn call(
+            &self,
+            _context: RequestContext,
+            _method: &str,
+            params: Value,
+        ) -> RpcResult<Value> {
+            if params.get("gate").and_then(Value::as_bool) == Some(true) {
+                self.started.add_permits(1);
+                // Deliberately ignore cancellation so the task keeps running
+                // after the server sends a terminal cancel/deadline error.
+                self.proceed.acquire().await.unwrap().forget();
+            }
+            Ok(params)
+        }
+
+        async fn request_finished(&self, _request_id: secretspec_ipc::RequestId, _committed: bool) {
+            self.finished.add_permits(1);
+        }
+    }
+
+    async fn send_json(io: &mut tokio::io::DuplexStream, value: Value) {
+        let bytes = serde_json::to_vec(&value).unwrap();
+        write_frame(io, &bytes, 32 * 1024).await.unwrap();
+    }
+
+    async fn recv_json(io: &mut tokio::io::DuplexStream) -> Value {
+        let frame = read_frame(io, 32 * 1024).await.unwrap().unwrap();
+        serde_json::from_slice(&frame).unwrap()
+    }
+
+    async fn init_raw_one(io: &mut tokio::io::DuplexStream) {
+        send_json(
+            io,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "rpc.initialize",
+                "_meta": {"deadline_unix_ms": deadline(Duration::from_secs(2))},
+                "params": {
+                    "protocol": "secretspec.resolver",
+                    "versions": [1],
+                    "client": {"name": "test", "version": "1"},
+                    "limits": {"max_frame_bytes": 32 * 1024, "max_in_flight": 1},
+                    "application": {}
+                }
+            }),
+        )
+        .await;
+        let reply = recv_json(io).await;
+        assert_eq!(reply["id"], 1);
+        assert!(reply.get("result").is_some(), "{reply}");
+    }
+
+    fn call_json(id: u64, params: Value, after: Duration) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "resolver.get",
+            "_meta": {"deadline_unix_ms": deadline(after)},
+            "params": params
+        })
+    }
+
+    async fn retry_until_released(
+        io: &mut tokio::io::DuplexStream,
+        next_id: &mut u64,
+        label: &str,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let id = *next_id;
+                *next_id += 1;
+                send_json(
+                    io,
+                    call_json(id, json!({"after": label}), Duration::from_secs(2)),
+                )
+                .await;
+                let reply = recv_json(io).await;
+                assert_eq!(reply["id"], id);
+                if reply.pointer("/error/data/kind").and_then(Value::as_str) == Some("unavailable")
+                {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                return reply;
+            }
+        })
+        .await
+        .expect("permit was never released after handler exited")
+    }
+
+    /// Regression test for #67: with `max_in_flight: 1`, a sequential call sent
+    /// immediately after the prior response arrives must not fail with `-32004
+    /// unavailable` even while `request_finished` for the prior call is still
+    /// running.
+    #[tokio::test]
+    async fn sequential_calls_succeed_while_prior_request_finished_is_blocked() {
+        let finish_entered = Arc::new(Notify::new());
+        let finish_release = Arc::new(Notify::new());
+        let handler = Arc::new(DelayedFinish {
+            finish_entered: finish_entered.clone(),
+            finish_release: finish_release.clone(),
+            target_id: 2,
+        });
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let server = tokio::spawn(serve(
+            server_read,
+            server_write,
+            handler,
+            ServerConfig::default(),
+        ));
+        let initialize = InitializeParams {
+            protocol: "secretspec.resolver".into(),
+            versions: vec![1],
+            client: Product {
+                name: "permit-regression".into(),
+                version: "1".into(),
+            },
+            limits: Limits {
+                max_frame_bytes: 32 * 1024,
+                max_in_flight: 1,
+            },
+            client_methods: Vec::new(),
+            application: json!({}),
+        };
+        let (client, _): (Client, secretspec_ipc::protocol::InitializeResult<Value>) =
+            Client::connect(
+                client_read,
+                client_write,
+                initialize,
+                deadline(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+
+        let first: Value = client
+            .call(
+                "resolver.get",
+                &json!({"step": 1}),
+                deadline(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["step"], 1);
+
+        // Wait until request 2 is parked inside `request_finished`, guaranteeing
+        // post-write cleanup has not completed yet.
+        tokio::time::timeout(Duration::from_secs(2), finish_entered.notified())
+            .await
+            .expect("first request never entered request_finished");
+
+        let second: Value = client
+            .call(
+                "resolver.get",
+                &json!({"step": 2}),
+                deadline(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["step"], 2);
+
+        finish_release.notify_one();
+        client
+            .close(deadline(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlapping_request_is_rejected_with_unavailable() {
+        let started = Arc::new(Semaphore::new(0));
+        let proceed = Arc::new(Semaphore::new(0));
+        let finished = Arc::new(Semaphore::new(0));
+        let (mut io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let server = tokio::spawn(serve(
+            server_read,
+            server_write,
+            Arc::new(GatedHandler {
+                started: started.clone(),
+                proceed: proceed.clone(),
+                finished,
+            }),
+            ServerConfig::default(),
+        ));
+        init_raw_one(&mut io).await;
+
+        send_json(
+            &mut io,
+            call_json(2, json!({"gate": true}), Duration::from_secs(2)),
+        )
+        .await;
+        started.acquire().await.unwrap().forget();
+
+        send_json(
+            &mut io,
+            call_json(3, json!({"overlap": true}), Duration::from_secs(2)),
+        )
+        .await;
+        let rejected = recv_json(&mut io).await;
+        assert_eq!(rejected["id"], 3);
+        assert_eq!(rejected["error"]["code"], -32004);
+        assert_eq!(rejected["error"]["data"]["kind"], "unavailable");
+        assert_eq!(rejected["error"]["data"]["retryable"], true);
+
+        proceed.add_permits(1);
+        let completed = recv_json(&mut io).await;
+        assert_eq!(completed["id"], 2);
+        assert_eq!(completed["result"]["gate"], true);
+
+        send_json(
+            &mut io,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "rpc.shutdown",
+                "_meta": {"deadline_unix_ms": deadline(Duration::from_secs(2))},
+                "params": {}
+            }),
+        )
+        .await;
+        let closed = recv_json(&mut io).await;
+        assert_eq!(closed["id"], 4);
+        assert_eq!(closed["result"], json!({}));
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_expired_non_cooperative_handlers_hold_permit_until_exit() {
+        let started = Arc::new(Semaphore::new(0));
+        let proceed = Arc::new(Semaphore::new(0));
+        let finished = Arc::new(Semaphore::new(0));
+        let (mut io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let server = tokio::spawn(serve(
+            server_read,
+            server_write,
+            Arc::new(GatedHandler {
+                started: started.clone(),
+                proceed: proceed.clone(),
+                finished: finished.clone(),
+            }),
+            ServerConfig::default(),
+        ));
+        init_raw_one(&mut io).await;
+
+        // 1. Cancelled non-cooperative handler keeps its permit until it exits.
+        send_json(
+            &mut io,
+            call_json(2, json!({"gate": true}), Duration::from_secs(2)),
+        )
+        .await;
+        started.acquire().await.unwrap().forget();
+        send_json(
+            &mut io,
+            json!({"jsonrpc": "2.0", "method": "rpc.cancel", "params": {"id": 2}}),
+        )
+        .await;
+        let cancelled = recv_json(&mut io).await;
+        assert_eq!(cancelled["id"], 2);
+        assert_eq!(cancelled["error"]["data"]["kind"], "cancelled");
+
+        send_json(&mut io, call_json(3, json!({}), Duration::from_secs(2))).await;
+        let rejected = recv_json(&mut io).await;
+        assert_eq!(rejected["id"], 3);
+        assert_eq!(rejected["error"]["code"], -32004);
+        assert_eq!(rejected["error"]["data"]["kind"], "unavailable");
+
+        proceed.add_permits(1);
+        finished.acquire().await.unwrap().forget();
+        let mut next_id = 4;
+        let after_cancel = retry_until_released(&mut io, &mut next_id, "cancel").await;
+        assert_eq!(after_cancel["result"]["after"], "cancel");
+        finished.acquire().await.unwrap().forget();
+
+        // 2. Deadline-expired non-cooperative handler keeps its permit until it exits.
+        let expired_id = next_id;
+        next_id += 1;
+        send_json(
+            &mut io,
+            call_json(expired_id, json!({"gate": true}), Duration::from_millis(80)),
+        )
+        .await;
+        started.acquire().await.unwrap().forget();
+        let expired = recv_json(&mut io).await;
+        assert_eq!(expired["id"], expired_id);
+        assert_eq!(expired["error"]["data"]["kind"], "deadline_exceeded");
+
+        let blocked_id = next_id;
+        next_id += 1;
+        send_json(
+            &mut io,
+            call_json(blocked_id, json!({}), Duration::from_secs(2)),
+        )
+        .await;
+        let rejected = recv_json(&mut io).await;
+        assert_eq!(rejected["id"], blocked_id);
+        assert_eq!(rejected["error"]["code"], -32004);
+        assert_eq!(rejected["error"]["data"]["kind"], "unavailable");
+
+        proceed.add_permits(1);
+        finished.acquire().await.unwrap().forget();
+        let after_expiry = retry_until_released(&mut io, &mut next_id, "deadline").await;
+        assert_eq!(after_expiry["result"]["after"], "deadline");
+
+        let shutdown_id = next_id;
+        send_json(
+            &mut io,
+            json!({
+                "jsonrpc": "2.0",
+                "id": shutdown_id,
+                "method": "rpc.shutdown",
+                "_meta": {"deadline_unix_ms": deadline(Duration::from_secs(2))},
+                "params": {}
+            }),
+        )
+        .await;
+        let closed = recv_json(&mut io).await;
+        assert_eq!(closed["id"], shutdown_id);
+        assert_eq!(closed["result"], json!({}));
+        server.await.unwrap().unwrap();
+    }
+}

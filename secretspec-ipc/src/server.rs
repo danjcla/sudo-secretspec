@@ -179,6 +179,7 @@ impl Peer {
             payload,
             limit,
             committed: None,
+            release_permit: None,
         };
         let queued = tokio::select! {
             biased;
@@ -312,6 +313,7 @@ struct WriterCommand {
     payload: Zeroizing<Vec<u8>>,
     limit: usize,
     committed: Option<oneshot::Sender<std::result::Result<(), ()>>>,
+    release_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Serve exactly one application session on a private byte stream.
@@ -340,6 +342,10 @@ where
     let writer_disconnected = disconnected.clone();
     let mut writer_task = tokio::spawn(async move {
         while let Some(command) = writer_rx.recv().await {
+            // Release a normal-completion permit before response bytes reach
+            // the client so an immediate follow-up request cannot observe
+            // `unavailable` while post-write cleanup finishes.
+            drop(command.release_permit);
             let outcome = write_frame(&mut writer, &command.payload, command.limit)
                 .await
                 .map_err(|_| ());
@@ -609,7 +615,6 @@ where
                 let task_inflight = inflight.clone();
                 let task_disconnected = disconnected.clone();
                 tasks.spawn(async move {
-                    let _permit = permit;
                     run_call(
                         request,
                         context,
@@ -618,6 +623,7 @@ where
                         task_inflight,
                         task_disconnected,
                         active_limit,
+                        permit,
                     )
                     .await;
                 });
@@ -938,6 +944,7 @@ async fn handle_notification(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_call<H: ApplicationHandler>(
     request: Request,
     context: RequestContext,
@@ -946,6 +953,7 @@ async fn run_call<H: ApplicationHandler>(
     inflight: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
     disconnected: CancellationToken,
     limit: usize,
+    permit: OwnedSemaphorePermit,
 ) {
     let mut operation = Box::pin(handler.call(context.clone(), &request.method, request.params));
     let response = tokio::select! {
@@ -957,6 +965,7 @@ async fn run_call<H: ApplicationHandler>(
             let _ = operation.await;
             handler.request_finished(request.id, false).await;
             inflight.lock().await.remove(&request.id);
+            drop(permit);
             return;
         }
         _ = context.cancellation.cancelled() => {
@@ -967,10 +976,12 @@ async fn run_call<H: ApplicationHandler>(
             let _ = operation.await;
             handler.request_finished(request.id, false).await;
             inflight.lock().await.remove(&request.id);
+            drop(permit);
             return;
         }
         result = &mut operation => response_from_result(request.id, result),
     };
+    let mut permit = Some(permit);
     let committed = commit_application_before(
         &writer,
         response,
@@ -978,10 +989,12 @@ async fn run_call<H: ApplicationHandler>(
         context.deadline,
         &context.cancellation,
         &disconnected,
+        &mut permit,
     )
     .await;
     handler.request_finished(request.id, committed).await;
     inflight.lock().await.remove(&request.id);
+    drop(permit);
 }
 
 /// Deadline and cancellation are themselves terminal outcomes. The channel is
@@ -998,6 +1011,7 @@ async fn send_terminal(
             payload,
             limit,
             committed: None,
+            release_permit: None,
         })
         .await
         .map_err(|_| Error::Closed)
@@ -1041,6 +1055,7 @@ async fn commit_application_before(
     deadline: Instant,
     cancellation: &CancellationToken,
     disconnected: &CancellationToken,
+    permit: &mut Option<OwnedSemaphorePermit>,
 ) -> bool {
     let encoded = response
         .validate_wire_integers()
@@ -1067,39 +1082,41 @@ async fn commit_application_before(
         }
     };
     let (committed_tx, committed_rx) = oneshot::channel();
-    let command = WriterCommand {
-        payload,
-        limit,
-        committed: Some(committed_tx),
-    };
 
     // Only cancellation/deadline that wins before enqueue may replace the
     // application response. Once the writer owns a frame, it is the sole
     // terminal outcome; a later write timeout closes the session instead of
     // queueing a second response.
-    let enqueued = tokio::select! {
+    let reserved = tokio::select! {
         biased;
         _ = tokio::time::sleep_until(deadline) => {
             cancellation.cancel();
             let response = Response::error(request_id, RpcError::new(ErrorKind::DeadlineExceeded));
             let _ = send_terminal(writer, response, limit).await;
-            false
+            return false;
         }
         _ = cancellation.cancelled() => {
             let response = Response::error(request_id, RpcError::new(ErrorKind::Cancelled));
             let _ = send_terminal(writer, response, limit).await;
-            false
+            return false;
         }
-        result = writer.send(command) => result.is_ok(),
+        result = writer.reserve() => result,
     };
-    if !enqueued {
+    let Ok(slot) = reserved else {
         return false;
-    }
+    };
 
     // The terminal response now precedes any later writer command. End the
-    // child callback lifetime before waiting for the bytes to commit so no
-    // detached callback can be queued behind its parent response.
+    // child callback lifetime before transferring the permit or letting the
+    // writer emit the bytes so no detached callback can be queued behind its
+    // parent response.
     cancellation.cancel();
+    slot.send(WriterCommand {
+        payload,
+        limit,
+        committed: Some(committed_tx),
+        release_permit: permit.take(),
+    });
 
     match tokio::time::timeout_at(deadline, committed_rx).await {
         Ok(Ok(Ok(()))) => application_response,
@@ -1123,6 +1140,7 @@ async fn commit(
                 payload,
                 limit,
                 committed: Some(committed_tx),
+                release_permit: None,
             })
             .await
             .map_err(|_| Error::Closed)?;
