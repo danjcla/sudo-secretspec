@@ -1,6 +1,7 @@
 import ast
 import contextlib
 import datetime
+import fcntl
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -595,7 +597,8 @@ class FreshCompactInstallTests(CompactSandbox):
         config = self.installed_config(layout)
         self.assertEqual(config['remote'], TARGET)
         self.assertFalse({'compact_archive', 'compact_remote'} & set(config))
-        self.assertEqual([p.get('dedicated') for p in self.payloads], [None])
+        self.assertEqual([(p.get('check_only'), p.get('dedicated')) for p in self.payloads],
+                         [(True, None), (None, None)])
 
     def test_unsuitable_destinations_and_mirrors_are_refused_before_changes(self):
         argv, layout = self.route('linux')
@@ -1238,6 +1241,246 @@ class MultiSourceTests(unittest.TestCase):
             self.assertNotEqual(sym_dir.returncode, 0)
             self.assertIn(b'symlink', sym_dir.stderr)
 
+    def test_provision_lock_serializes_atomic_authorized_keys_and_refuses_unsafe_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'mirror-home'
+            keys = home / '.config/sudo-secretspec-backup'
+            ssh = home / '.ssh'
+            keys.mkdir(parents=True, mode=0o700)
+            ssh.mkdir(mode=0o700)
+            auth = ssh / 'authorized_keys'
+            # Pre-populate without a trailing newline to test atomic newline insertion.
+            auth.write_text('ssh-ed25519 AAAAop operator')
+            os.chmod(auth, 0o600)
+            lock_path = keys / '.provision.lock'
+
+            # Symlinked .provision.lock is refused for both check_only and provisioning.
+            lock_path.symlink_to(root / 'lock-target')
+            for check_only in (True, False):
+                res = self.run_remote(home, str(root / 'sym-lock.git'), source_id='source-a',
+                                      ssh_public='ssh-ed25519 AAAAsym sym', check_only=check_only)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(b'symlink', res.stderr)
+            self.assertFalse((root / 'lock-target').exists())
+            lock_path.unlink()
+
+            # Non-regular (FIFO) .provision.lock is refused.
+            os.mkfifo(lock_path, 0o600)
+            fifo_res = self.run_remote(home, str(root / 'fifo-lock.git'), source_id='source-a',
+                                       ssh_public='ssh-ed25519 AAAAfifo fifo')
+            self.assertNotEqual(fifo_res.returncode, 0)
+            self.assertIn(b'unsafe provision lock', fifo_res.stderr)
+            lock_path.unlink()
+
+            # Hold .provision.lock while launching REMOTE_SETUP, mutate authorized_keys,
+            # then release so REMOTE_SETUP must re-read under the lock and detect conflicts.
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                repo_conflict = str(root / 'blocked.git')
+                payload = json.dumps({
+                    'repo': repo_conflict,
+                    'recovery_key': 'key-a\n',
+                    'ssh_public': 'ssh-ed25519 AAAAkeyA source-a',
+                    'source_id': 'source-a',
+                }).encode()
+                proc = subprocess.Popen(
+                    [sys.executable, '-c', install.REMOTE_SETUP],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=dict(os.environ, HOME=str(home)))
+                proc.stdin.write(payload)
+                proc.stdin.close()
+                # Process must remain blocked waiting for LOCK_EX.
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    proc.wait(timeout=0.15)
+                # Write a conflicting binding for the same key while holding the lock.
+                auth.write_text('ssh-ed25519 AAAAop operator\nssh-ed25519 AAAAkeyA injected\n')
+                os.chmod(auth, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                proc.wait(timeout=10)
+                out = proc.stdout.read()
+                err = proc.stderr.read()
+                proc.stdout.close()
+                proc.stderr.close()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                os.close(lock_fd)
+            self.assertNotEqual(proc.returncode, 0, out)
+            self.assertIn(b'different binding', err)
+            self.assertFalse(Path(repo_conflict).exists())
+
+            # Restore authorized_keys without trailing newline and run concurrent provisions.
+            auth.write_text('ssh-ed25519 AAAAop operator')
+            os.chmod(auth, 0o600)
+            orig_inode = auth.stat().st_ino
+            results = {}
+
+            def worker(idx):
+                sid = f'source-{idx}'
+                results[sid] = self.run_remote(
+                    home, str(root / f'{sid}.git'), source_id=sid,
+                    recovery_key=f'key-{idx}\n',
+                    ssh_public=f'ssh-ed25519 AAAAkey{idx} {sid}', dedicated=True)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+                self.assertFalse(t.is_alive())
+            for sid, res in results.items():
+                self.assertEqual(res.returncode, 0, (sid, res.stderr.decode()))
+
+            # Atomic replacement changed the inode and preserved 0600 modes and every line.
+            self.assertNotEqual(auth.stat().st_ino, orig_inode)
+            self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+            lines = auth.read_text().splitlines()
+            self.assertEqual(len(lines), 5)
+            self.assertEqual(lines[0], 'ssh-ed25519 AAAAop operator')
+            for i in range(4):
+                sid = f'source-{i}'
+                wrapper = keys / 'sources' / sid / 'git-only'
+                self.assertIn(f'restrict,command="{wrapper}" ssh-ed25519 AAAAkey{i} {sid}', lines)
+
+    def test_legacy_source_id_none_refuses_different_repo_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'mirror-home'
+            home.mkdir()
+            repo_a = str(root / 'host-a.git')
+            repo_b = str(root / 'host-b.git')
+            res_a = self.run_remote(home, repo_a, recovery_key='shared-key\n',
+                                    ssh_public='ssh-ed25519 AAAAa host-a')
+            self.assertEqual(res_a.returncode, 0, res_a.stderr.decode())
+            wrapper = home / '.config/sudo-secretspec-backup/git-only'
+            wrapper_before = wrapper.read_bytes()
+            auth_before = (home / '.ssh/authorized_keys').read_text()
+
+            # check_only reports source_repo_mismatch without changing anything.
+            check_b = self.run_remote(home, repo_b, recovery_key='shared-key\n',
+                                      ssh_public='ssh-ed25519 AAAAb host-b', check_only=True)
+            self.assertEqual(check_b.returncode, 0, check_b.stderr.decode())
+            self.assertTrue(json.loads(check_b.stdout)['source_repo_mismatch'])
+
+            # Provisioning without source_id against a different repo is refused even with same key.
+            res_b = self.run_remote(home, repo_b, recovery_key='shared-key\n',
+                                    ssh_public='ssh-ed25519 AAAAb host-b')
+            self.assertNotEqual(res_b.returncode, 0)
+            self.assertIn(b'existing source repository differs', res_b.stderr)
+            self.assertEqual(wrapper.read_bytes(), wrapper_before)
+            self.assertEqual((home / '.ssh/authorized_keys').read_text(), auth_before)
+            self.assertFalse(Path(repo_b).exists())
+
+            # Re-running against the same legacy repo (even via a symlink alias) stays idempotent.
+            alias = root / 'alias'
+            alias.symlink_to(root)
+            res_same = self.run_remote(home, str(alias / 'host-a.git'), recovery_key='shared-key\n',
+                                       ssh_public='ssh-ed25519 AAAAa host-a')
+            self.assertEqual(res_same.returncode, 0, res_same.stderr.decode())
+
+    def test_remote_setup_rejects_leading_ssh_key_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'mirror-home'
+            home.mkdir()
+            for bad_key in (
+                'command="id" ssh-ed25519 AAAAkey comment',
+                'from="127.0.0.1",restrict ssh-ed25519 AAAAkey comment',
+                'no-pty ssh-ed25519 AAAAkey comment',
+                'not-a-key-type ssh-ed25519 AAAAkey comment',
+            ):
+                with self.subTest(bad_key=bad_key):
+                    repo = root / 'opt.git'
+                    res = self.run_remote(home, str(repo), ssh_public=bad_key)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(b'invalid SSH public key', res.stderr)
+                    self.assertFalse(repo.exists())
+                    self.assertFalse((home / '.ssh/authorized_keys').exists())
+
+    def test_git_only_embeds_resolved_repo_after_git_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'mirror-home'
+            home.mkdir()
+            real_parent = root / 'real-repos'
+            real_parent.mkdir()
+            alias_parent = root / 'alias-repos'
+            alias_parent.symlink_to(real_parent)
+            raw_repo = str(alias_parent / 'repo.git')
+            expected_resolved = os.path.realpath(raw_repo)
+            self.assertNotEqual(raw_repo, expected_resolved)
+
+            res = self.run_remote(home, raw_repo, source_id='source-a',
+                                  recovery_key='key-a\n', ssh_public='ssh-ed25519 AAAAa source-a')
+            self.assertEqual(res.returncode, 0, res.stderr.decode())
+            wrapper = home / '.config/sudo-secretspec-backup/sources/source-a/git-only'
+            wrapper_text = wrapper.read_text()
+            self.assertIn(f'os.execv("/usr/bin/git", ["git",cmd[4:],{expected_resolved!r}])',
+                          wrapper_text)
+            self.assertNotIn(f'os.execv("/usr/bin/git", ["git",cmd[4:],{raw_repo!r}])',
+                             wrapper_text)
+            allowed = subprocess.run([sys.executable, str(wrapper)], input=b'0000',
+                                     capture_output=True, check=False,
+                                     env=dict(os.environ, HOME=str(home),
+                                              SSH_ORIGINAL_COMMAND=shlex.join(['git-upload-pack', raw_repo])))
+            self.assertNotEqual(allowed.returncode, 126)
+            self.assertTrue(allowed.stdout)
+
+            # Simulate an ancestor symlink swap during git init --bare:
+            # 1) swapping into ~/.config/sudo-secretspec-backup must be rejected post-init.
+            # 2) swapping to a non-protected directory embeds the post-init realpath.
+            for mode in ('protected', 'relocated'):
+                with self.subTest(mode=mode):
+                    sub = root / ('swap-' + mode)
+                    sub_home = sub / 'home'
+                    sub_home.mkdir(parents=True)
+                    orig_dir = sub / 'orig'
+                    orig_dir.mkdir()
+                    alt_dir = (sub_home / '.config/sudo-secretspec-backup/nested'
+                               if mode == 'protected' else sub / 'alt')
+                    alt_dir.mkdir(parents=True)
+                    link = sub / 'link'
+                    link.symlink_to(orig_dir)
+                    swap_repo = str(link / 'swap.git')
+                    harness = (
+                        'import io, json, os, pathlib, subprocess, sys\n'
+                        'real_run = subprocess.run\n'
+                        'link, alt = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n'
+                        'def hooked_run(cmd, *a, **kw):\n'
+                        '    res = real_run(cmd, *a, **kw)\n'
+                        '    if cmd[:3] == ["/usr/bin/git", "init", "--bare"]:\n'
+                        '        target = link.resolve() / "swap.git"\n'
+                        '        link.unlink()\n'
+                        '        link.symlink_to(alt)\n'
+                        '        target.rename(alt / "swap.git")\n'
+                        '    return res\n'
+                        'subprocess.run = hooked_run\n'
+                        f'exec(compile({install.REMOTE_SETUP!r}, "remote_setup", "exec"), {{"__name__": "__main__"}})\n'
+                    )
+                    payload = json.dumps({
+                        'repo': swap_repo,
+                        'source_id': 'source-s',
+                        'recovery_key': 'key-s\n',
+                        'ssh_public': 'ssh-ed25519 AAAAs source-s',
+                    }).encode()
+                    r = subprocess.run([sys.executable, '-c', harness, str(link), str(alt_dir)],
+                                       input=payload, capture_output=True,
+                                       env=dict(os.environ, HOME=str(sub_home)), check=False)
+                    swap_wrapper = sub_home / '.config/sudo-secretspec-backup/sources/source-s/git-only'
+                    if mode == 'protected':
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertIn(b'separate from backup keys', r.stderr)
+                        self.assertFalse(swap_wrapper.exists())
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stderr.decode())
+                        post_resolved = os.path.realpath(swap_repo)
+                        self.assertIn(f'os.execv("/usr/bin/git", ["git",cmd[4:],{post_resolved!r}])',
+                                      swap_wrapper.read_text())
+
 
 class MultiSourceInstallFlowTests(CompactSandbox):
     def test_invalid_source_id_and_repo_traversal_are_refused_by_cli(self):
@@ -1295,6 +1538,26 @@ class MultiSourceInstallFlowTests(CompactSandbox):
                 self.assert_refused(full_argv, pattern, allowed=('sudo',))
                 self.assert_refused(full_argv + ['--compact-archive', str(layout.state / 'compact')],
                                     pattern, allowed=('sudo',))
+
+    def test_fresh_install_without_source_id_runs_check_only_preflight(self):
+        argv, layout = self.route('linux')
+        for flag, pattern in (
+            ({'unused': True, 'recovery_key': True}, 'already holds a recovery key and this host has none'),
+            ({'unused': True, 'recovery_key': False, 'source_conflict': True}, 'another backup source'),
+            ({'unused': True, 'recovery_key': False, 'source_repo_mismatch': True},
+             'mirror account is already bound to a different remote repository'),
+        ):
+            with self.subTest(flag=flag):
+                self.found = flag
+                self.assert_refused(argv, pattern, allowed=('sudo',))
+                self.assertEqual(len(self.payloads), 1)
+                self.assertTrue(self.payloads[0].get('check_only'))
+                self.assertNotIn('source_id', self.payloads[0])
+                self.assert_refused(argv + ['--compact-archive', str(layout.state / 'compact')],
+                                    pattern, allowed=('sudo',))
+                self.assertEqual(len(self.payloads), 1)
+                self.assertTrue(self.payloads[0].get('check_only'))
+                self.assertNotIn('source_id', self.payloads[0])
 
     @unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'), 'age executables required')
     def test_end_to_end_two_sources_share_mirror_account(self):
