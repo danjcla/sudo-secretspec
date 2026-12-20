@@ -118,7 +118,7 @@ jobs:
       # sqlite (rusqlite is not `bundled`). This runner has no pkg-config, so
       # libsqlite3-sys needs the MSVC library from vcpkg.
       - name: Install static SQLite (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
           # Link SQLite statically so the published extension DLL does not need
