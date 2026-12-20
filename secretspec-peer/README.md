@@ -83,14 +83,19 @@ Rejected forms:
 - Unsupported bare schemes (`iroh:`, `file:`, `git://`, `ext::`, `fd::`,
   `ftp://`, bare local paths without `dir:`/`git:`), empty path segments, or
   `.` / `..` path traversal segments.
-- Explicit `git:` also rejects empty values, bare `git://`, leading `-`, control
-  characters, `<helper>::` remote-helper syntax (e.g. `ext::`, `fd::`), and
+- Explicit `git:` allows only `https://`, `http://`, `ssh://`, `file:///...`,
+  absolute local paths, or `[user@]host:path` SCP remotes (pinning
+  `GIT_ALLOW_PROTOCOL=file:ssh:https:http`), and rejects empty values,
+  `git://` / `git:git://`, leading `-` (including on `user`, `host`, or `path`),
+  control characters, `<transport>::` remote-helper syntax (e.g. `ext::`,
+  `fd::`, `my_helper::`), disallowed URL schemes (e.g. `hg://`, `ftp://`), and
   shell command/quote injection characters (`` ` ``, `$`, `;`, `|`, `<`, `>`,
   `\`, `'`, `"`).
 - Non-`git` SCP usernames (e.g. `alice@host:org/repo.git`) are not normalized as
   bare remotes; use `ssh://alice@host/org/repo.git` or explicit `git:`.
 
-Note: `dir:` paths are preserved verbatim as long as non-empty.
+Note: `dir:` paths are preserved verbatim as long as non-empty and free of
+control characters.
 
 ## Phase 4 (harden / upstream prep)
 

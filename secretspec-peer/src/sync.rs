@@ -22,6 +22,11 @@ impl RelayUri {
             if path.is_empty() {
                 return Err(Error::msg("dir relay URI needs a path"));
             }
+            if path.chars().any(char::is_control) {
+                return Err(Error::msg(
+                    "dir relay URI must not contain control characters",
+                ));
+            }
             return Ok(Self::Dir(PathBuf::from(path)));
         }
         if uri.starts_with("git:") {
@@ -595,13 +600,25 @@ mod tests {
             "https://github.com/org/repo.git\n--upload-pack=sh",
             "ssh://git@github.com/org/repo with spaces.git",
             "git:git@github.com:org/repo.git\nfoo",
+            "git:git@github.com:org/repo.git\rfoo",
             "git:git@github.com:org/repo.git\tfoo",
             "git:git@github.com:org/repo.git\0",
+            "git:my_helper::arg",
+            "git:hg://example.com/repo",
+            "git:git://github.com/org/repo.git",
+            "git:ssh://-oProxyCommand=id/org/repo.git",
+            "git:alice@-oProxyCommand=id:org/repo.git",
+            "dir:/tmp/a\nb",
+            "dir:/tmp/a\rb",
+            "dir:/tmp/a\tb",
+            "dir:/tmp/a\0b",
+            "dir:/tmp/a\x1bb",
+            "dir:/tmp/a\x7fb",
         ];
         for raw in rejected {
             assert!(
                 RelayUri::parse(raw).is_err(),
-                "expected control/whitespace rejected: {raw:?}"
+                "expected control/whitespace/unsafe relay URI rejected: {raw:?}"
             );
         }
     }
