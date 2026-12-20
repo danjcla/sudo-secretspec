@@ -108,6 +108,42 @@ fn flock(file: &File, operation: c_int) -> io::Result<()> {
     }
 }
 
+fn unlock_file(file: &File) {
+    // Explicit LOCK_UN clears the kernel flock on the shared open file
+    // description immediately even if a sibling thread is between fork() and
+    // exec() (before O_CLOEXEC closes inherited fds; issue #68).
+    let _ = flock(file, libc::LOCK_UN);
+}
+
+/// Releases a locked marker's `flock` with `LOCK_UN` before closing its fd.
+struct ProbeLock(Option<File>);
+
+impl ProbeLock {
+    fn new(file: File) -> Self {
+        Self(Some(file))
+    }
+
+    fn file(&self) -> &File {
+        self.0.as_ref().expect("probe lock file still held")
+    }
+
+    fn file_mut(&mut self) -> &mut File {
+        self.0.as_mut().expect("probe lock file still held")
+    }
+
+    fn into_inner(mut self) -> File {
+        self.0.take().expect("probe lock file still held")
+    }
+}
+
+impl Drop for ProbeLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            unlock_file(&file);
+        }
+    }
+}
+
 /// Run `f` with the umask forced to `0o077`, then put the old one back. sudo
 /// combines its own `umask=0077` with the caller's (no `umask_override`), so a
 /// caller with umask `0777` would otherwise create these as mode `0000`.
@@ -366,7 +402,7 @@ impl Marker {
 
         for _ in 0..MAX_ACQUIRE_RETRIES {
             let (dir_path, dir_file) = ensure_dir(vault)?;
-            let mut file = with_private_umask(|| {
+            let file = with_private_umask(|| {
                 open_marker_at(
                     &dir_file,
                     &name,
@@ -383,12 +419,13 @@ impl Marker {
             // for an instant while it probes a file it found mid-creation, and
             // failing the broker for that would be a self-inflicted outage.
             flock(&file, libc::LOCK_EX)?;
-            let fd_meta = file.metadata()?;
+            let mut locked = ProbeLock::new(file);
+            let fd_meta = locked.file().metadata()?;
             if !fd_meta.is_file() || fd_meta.uid() != euid || fd_meta.nlink() != 1 {
                 // If a reaper unlinked our file during the create-to-lock gap,
                 // `nlink()` is 0; recreate it under a fresh inode.
                 if fd_meta.is_file() && fd_meta.uid() == euid && fd_meta.nlink() == 0 {
-                    drop(file);
+                    drop(locked);
                     continue;
                 }
                 return Err(io::Error::new(
@@ -405,15 +442,15 @@ impl Marker {
                         && entry.ino == fd_meta.ino() =>
                 {
                     // Diagnostic only; the lock, not the content, is the proof.
-                    let _ = file.write_all(detail.as_bytes());
+                    let _ = locked.file_mut().write_all(detail.as_bytes());
                     return Ok(Marker {
-                        file,
+                        file: locked.into_inner(),
                         path: dir_path.join(&name_str),
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     // Unlinked between create and lock; retry on a fresh inode.
-                    drop(file);
+                    drop(locked);
                     continue;
                 }
                 Ok(_) => {
@@ -434,11 +471,22 @@ impl Marker {
     /// Remove the marker while still holding its lock, then release it.
     pub fn release(self) {
         let _ = fs::remove_file(&self.path);
-        drop(self.file);
+        drop(self);
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN clears the kernel flock on the shared open file
+        // description immediately even if a sibling thread is between fork() and
+        // exec() (before O_CLOEXEC closes inherited fds; issue #68).
+        // `Marker::release` unlinks the file before dropping `self`, preserving
+        // the unlink-before-unlock invariant.
+        unlock_file(&self.file);
     }
 }
 
@@ -534,7 +582,7 @@ fn select_candidates(found: Vec<Candidate>, cap: usize) -> Vec<Candidate> {
 }
 
 enum Probe {
-    Locked(File, fs::Metadata),
+    Locked(ProbeLock, fs::Metadata),
     Live,
     Gone,
 }
@@ -578,6 +626,7 @@ fn probe_opened(dir_file: &File, name: &CString, file: File, owner: u32) -> io::
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Probe::Live),
         Err(e) => return Err(e),
     }
+    let locked = ProbeLock::new(file);
     // Confirm the directory entry still names the exact inode we locked.
     match fstatat_nofollow(dir_file, name) {
         Ok(entry) if entry.dev == meta.dev() && entry.ino == meta.ino() => {
@@ -587,7 +636,7 @@ fn probe_opened(dir_file: &File, name: &CString, file: File, owner: u32) -> io::
                     "in-flight marker is not a single-name regular file owned by the service user",
                 ));
             }
-            Ok(Probe::Locked(file, meta))
+            Ok(Probe::Locked(locked, meta))
         }
         Ok(_) => Ok(Probe::Gone),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Probe::Gone),
@@ -677,7 +726,7 @@ fn settle(
     candidate: &Candidate,
 ) -> Result<Settled, SettleError> {
     let (locked, locked_meta) = match probe_in_dir(dir_file, &candidate.name, service_uid) {
-        Ok(Probe::Locked(file, meta)) => (file, meta),
+        Ok(Probe::Locked(lock, meta)) => (lock, meta),
         Ok(Probe::Live) => return Ok(Settled::Live),
         Ok(Probe::Gone) => return Ok(Settled::Gone),
         Err(e) => return Err(SettleError::Marker(e)),
@@ -709,6 +758,8 @@ fn settle(
         && entry.dev == locked_meta.dev()
         && entry.ino == locked_meta.ino()
     {
+        // Unlink while `locked` still holds LOCK_EX; `ProbeLock::drop` then
+        // issues LOCK_UN before closing the descriptor.
         let _ = unlink_at(dir_file, &candidate.name);
     }
     drop(locked);
@@ -748,7 +799,7 @@ pub fn stale_markers(vault: &Path, owner: Option<u32>, min_age: Duration) -> Vec
         // Read from the descriptor just validated, never by path again, and
         // keep only a short printable line: this text reaches a root terminal.
         let mut head = Vec::new();
-        let _ = (&mut file).take(256).read_to_end(&mut head);
+        let _ = file.file_mut().take(256).read_to_end(&mut head);
         let detail = String::from_utf8_lossy(&head)
             .lines()
             .next()
@@ -1721,6 +1772,207 @@ mod tests {
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
+        }
+    }
+
+    struct InheritedFdChild {
+        pid: libc::pid_t,
+        release_write_fd: c_int,
+    }
+
+    impl InheritedFdChild {
+        /// Fork a child that inherits open fds (simulating the window between
+        /// `fork()` and `execve()` before `O_CLOEXEC` closes them) and blocks
+        /// on a pipe until dropped.
+        fn spawn() -> Self {
+            let mut fds = [0 as c_int; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                panic!("fork failed: {err}");
+            }
+            if pid == 0 {
+                unsafe {
+                    libc::close(fds[1]);
+                    let mut byte = 0u8;
+                    let _ = libc::read(fds[0], (&raw mut byte).cast(), 1);
+                    libc::close(fds[0]);
+                    libc::_exit(0);
+                }
+            }
+            unsafe { libc::close(fds[0]) };
+            Self {
+                pid,
+                release_write_fd: fds[1],
+            }
+        }
+    }
+
+    impl Drop for InheritedFdChild {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.release_write_fd);
+                let mut status: c_int = 0;
+                libc::waitpid(self.pid, &mut status, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn marker_and_probe_unlock_clear_inherited_fd_lock_on_normal_and_early_exits() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = vault(tmp.path());
+        let me = uid();
+
+        // 1. Marker::drop issues LOCK_UN even while a forked child inherits the fd.
+        let dead = uuid::Uuid::new_v4();
+        let dead_marker = Marker::acquire(&vault, dead, "dead").unwrap();
+        let dead_path = dead_marker.path().to_path_buf();
+        let child = InheritedFdChild::spawn();
+        drop(dead_marker);
+        let stale = stale_markers(&vault, Some(me), Duration::ZERO);
+        assert_eq!(stale.len(), 1, "expected dead marker after Marker::drop");
+        assert_eq!(stale[0].transaction, dead);
+        assert!(dead_path.exists());
+        drop(child);
+
+        // 2. ProbeLock::drop issues LOCK_UN while a child inherits the probe fd.
+        let dir_file = open_dir_nofollow(&vault.join(DIR_NAME)).unwrap();
+        let dead_name = c_file_name(&dead.to_string()).unwrap();
+        let probed = match probe_in_dir(&dir_file, &dead_name, me).unwrap() {
+            Probe::Locked(lock, _) => lock,
+            _ => panic!("dead marker must be probeable"),
+        };
+        let child = InheritedFdChild::spawn();
+        drop(probed);
+        let stale = stale_markers(&vault, Some(me), Duration::ZERO);
+        assert_eq!(stale.len(), 1, "expected dead marker after ProbeLock::drop");
+        assert_eq!(stale[0].transaction, dead);
+        drop(child);
+        fs::remove_file(&dead_path).unwrap();
+
+        // 3. Marker::release unlinks before issuing LOCK_UN.
+        let released = uuid::Uuid::new_v4();
+        let released_marker = Marker::acquire(&vault, released, "released").unwrap();
+        let released_path = released_marker.path().to_path_buf();
+        let observer = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&released_path)
+            .unwrap();
+        let child = InheritedFdChild::spawn();
+        released_marker.release();
+        assert!(!released_path.exists(), "Marker::release must unlink file");
+        flock(&observer, libc::LOCK_EX | libc::LOCK_NB)
+            .expect("Marker::release must issue LOCK_UN before closing fd");
+        unlock_file(&observer);
+        drop(observer);
+        drop(child);
+
+        // 4. Marker::acquire_with_hook post-flock retry path (`nlink == 0`) must
+        //    issue LOCK_UN on the unlinked first-attempt inode before retrying.
+        let retried = uuid::Uuid::new_v4();
+        let retried_path = vault.join(DIR_NAME).join(retried.to_string());
+        let mut first_observer: Option<File> = None;
+        let mut first_child: Option<InheritedFdChild> = None;
+        let mut attempt = 0usize;
+        let marker = Marker::acquire_with_hook(&vault, retried, "retried", || {
+            if attempt == 0 {
+                attempt += 1;
+                let obs = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&retried_path)
+                    .unwrap();
+                fs::remove_file(&retried_path).unwrap();
+                first_child = Some(InheritedFdChild::spawn());
+                first_observer = Some(obs);
+            }
+        })
+        .unwrap();
+        let obs = first_observer.take().unwrap();
+        flock(&obs, libc::LOCK_EX | libc::LOCK_NB)
+            .expect("acquire_with_hook nlink==0 retry must issue LOCK_UN on unlinked inode");
+        unlock_file(&obs);
+        drop(obs);
+        drop(first_child);
+        marker.release();
+
+        // 5. Marker::acquire_with_hook post-flock `AlreadyExists` error path must
+        //    issue LOCK_UN on the displaced inode before returning Err.
+        let replaced = uuid::Uuid::new_v4();
+        let replaced_path = vault.join(DIR_NAME).join(replaced.to_string());
+        let moved_path = vault.join("moved-acquire");
+        let mut err_observer: Option<File> = None;
+        let mut err_child: Option<InheritedFdChild> = None;
+        let err = Marker::acquire_with_hook(&vault, replaced, "replaced", || {
+            let obs = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&replaced_path)
+                .unwrap();
+            fs::rename(&replaced_path, &moved_path).unwrap();
+            fs::write(&replaced_path, b"replacement").unwrap();
+            fs::set_permissions(&replaced_path, fs::Permissions::from_mode(0o600)).unwrap();
+            err_child = Some(InheritedFdChild::spawn());
+            err_observer = Some(obs);
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        let obs = err_observer.take().unwrap();
+        flock(&obs, libc::LOCK_EX | libc::LOCK_NB)
+            .expect("acquire_with_hook AlreadyExists exit must issue LOCK_UN");
+        unlock_file(&obs);
+        drop(obs);
+        drop(err_child);
+        let _ = fs::remove_file(&replaced_path);
+        let _ = fs::remove_file(&moved_path);
+
+        // 6. probe_opened post-flock `Probe::Gone` early exits (`NotFound` and
+        //    displaced inode) must issue LOCK_UN when an inherited fd is alive.
+        for displace_with_replacement in [false, true] {
+            let tx = uuid::Uuid::new_v4();
+            let m = Marker::acquire(&vault, tx, "probe-gone").unwrap();
+            let p = m.path().to_path_buf();
+            drop(m);
+            let cname = c_file_name(&tx.to_string()).unwrap();
+            let opened = open_marker_at(
+                &dir_file,
+                &cname,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap();
+            let obs = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&p)
+                .unwrap();
+            let moved = vault.join("moved-probe");
+            fs::rename(&p, &moved).unwrap();
+            if displace_with_replacement {
+                fs::write(&p, b"other").unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let child = InheritedFdChild::spawn();
+            assert!(matches!(
+                probe_opened(&dir_file, &cname, opened, me).unwrap(),
+                Probe::Gone
+            ));
+            flock(&obs, libc::LOCK_EX | libc::LOCK_NB)
+                .expect("probe_opened Probe::Gone early exit must issue LOCK_UN");
+            unlock_file(&obs);
+            drop(obs);
+            drop(child);
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(&moved);
         }
     }
 }
