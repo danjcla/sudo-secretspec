@@ -2295,4 +2295,277 @@ mod permit_release_regression {
         assert_eq!(closed["result"], json!({}));
         server.await.unwrap().unwrap();
     }
+
+    struct BackpressureHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        max_active: Arc<std::sync::atomic::AtomicUsize>,
+        called: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ApplicationHandler for BackpressureHandler {
+        fn protocol(&self) -> &'static str {
+            "secretspec.resolver"
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            vec!["resolver.get".into()]
+        }
+
+        async fn initialize(
+            &self,
+            _context: &RequestContext,
+            application: Value,
+        ) -> RpcResult<Value> {
+            Ok(application)
+        }
+
+        async fn call(
+            &self,
+            _context: RequestContext,
+            _method: &str,
+            params: Value,
+        ) -> RpcResult<Value> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(now, Ordering::SeqCst);
+            self.called.notify_one();
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(params)
+        }
+    }
+
+    struct BoundedCleanupHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        finish_entered: Arc<Semaphore>,
+        finish_release: Arc<Semaphore>,
+    }
+
+    #[async_trait]
+    impl ApplicationHandler for BoundedCleanupHandler {
+        fn protocol(&self) -> &'static str {
+            "secretspec.resolver"
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            vec!["resolver.get".into()]
+        }
+
+        async fn initialize(
+            &self,
+            _context: &RequestContext,
+            application: Value,
+        ) -> RpcResult<Value> {
+            Ok(application)
+        }
+
+        async fn call(
+            &self,
+            _context: RequestContext,
+            _method: &str,
+            params: Value,
+        ) -> RpcResult<Value> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(params)
+        }
+
+        async fn request_finished(&self, _request_id: secretspec_ipc::RequestId, _committed: bool) {
+            self.finish_entered.add_permits(1);
+            self.finish_release.acquire().await.unwrap().forget();
+        }
+    }
+
+    #[tokio::test]
+    async fn pipelined_request_under_stalled_reader_does_not_exceed_max_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(Notify::new());
+
+        // Large client->server buffer so pipelined requests arrive freely;
+        // tiny server->client buffer so a 4 KiB response blocks writer_task
+        // inside `write_all(&frame[..frame.len() - 1])` when the reader stalls.
+        let (mut client_write, server_read) = tokio::io::duplex(64 * 1024);
+        let (server_write, mut client_read) = tokio::io::duplex(64);
+        let server = tokio::spawn(serve(
+            server_read,
+            server_write,
+            Arc::new(BackpressureHandler {
+                calls: calls.clone(),
+                active,
+                max_active: max_active.clone(),
+                called: called.clone(),
+            }),
+            ServerConfig::default(),
+        ));
+
+        send_json(
+            &mut client_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "rpc.initialize",
+                "_meta": {"deadline_unix_ms": deadline(Duration::from_secs(2))},
+                "params": {
+                    "protocol": "secretspec.resolver",
+                    "versions": [1],
+                    "client": {"name": "test", "version": "1"},
+                    "limits": {"max_frame_bytes": 32 * 1024, "max_in_flight": 1},
+                    "application": {}
+                }
+            }),
+        )
+        .await;
+        let init_reply = recv_json(&mut client_read).await;
+        assert_eq!(init_reply["id"], 1);
+        assert!(init_reply.get("result").is_some(), "{init_reply}");
+
+        // Send request 2 with a payload larger than the 64-byte outbound buffer
+        // and stop reading from `client_read`.
+        let pad = "x".repeat(4096);
+        send_json(
+            &mut client_write,
+            call_json(2, json!({"pad": pad}), Duration::from_secs(2)),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), called.notified())
+            .await
+            .expect("request 2 never reached handler");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Pipeline request 3 while request 2's response is stalled mid-write.
+        send_json(
+            &mut client_write,
+            call_json(3, json!({"pipelined": true}), Duration::from_secs(2)),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "pipelined request 3 must not enter handler while request 2 is backpressured"
+        );
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        // Drain the stalled outbound buffer: request 2 completes, request 3 was
+        // rejected with -32004 unavailable.
+        let reply2 = recv_json(&mut client_read).await;
+        assert_eq!(reply2["id"], 2);
+        assert_eq!(reply2["result"]["pad"].as_str().map(str::len), Some(4096));
+
+        let reply3 = recv_json(&mut client_read).await;
+        assert_eq!(reply3["id"], 3);
+        assert_eq!(reply3["error"]["code"], -32004);
+        assert_eq!(reply3["error"]["data"]["kind"], "unavailable");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        send_json(
+            &mut client_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "rpc.shutdown",
+                "_meta": {"deadline_unix_ms": deadline(Duration::from_secs(2))},
+                "params": {}
+            }),
+        )
+        .await;
+        let closed = recv_json(&mut client_read).await;
+        assert_eq!(closed["id"], 4);
+        assert_eq!(closed["result"], json!({}));
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_request_finished_cleanup_is_bounded_by_max_in_flight_plus_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let finish_entered = Arc::new(Semaphore::new(0));
+        let finish_release = Arc::new(Semaphore::new(0));
+        let (mut io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let server = tokio::spawn(serve(
+            server_read,
+            server_write,
+            Arc::new(BoundedCleanupHandler {
+                calls: calls.clone(),
+                finish_entered: finish_entered.clone(),
+                finish_release: finish_release.clone(),
+            }),
+            ServerConfig::default(),
+        ));
+        init_raw_one(&mut io).await;
+
+        // First call succeeds and parks inside `request_finished` (cleanup permit 1/2).
+        send_json(
+            &mut io,
+            call_json(2, json!({"step": 1}), Duration::from_secs(2)),
+        )
+        .await;
+        let r2 = recv_json(&mut io).await;
+        assert_eq!(r2["id"], 2);
+        assert_eq!(r2["result"]["step"], 1);
+        tokio::time::timeout(Duration::from_secs(2), finish_entered.acquire())
+            .await
+            .expect("request 2 did not enter request_finished")
+            .unwrap()
+            .forget();
+
+        // Immediate second sequential call still succeeds (cleanup permit 2/2).
+        send_json(
+            &mut io,
+            call_json(3, json!({"step": 2}), Duration::from_secs(2)),
+        )
+        .await;
+        let r3 = recv_json(&mut io).await;
+        assert_eq!(r3["id"], 3);
+        assert_eq!(r3["result"]["step"], 2);
+        tokio::time::timeout(Duration::from_secs(2), finish_entered.acquire())
+            .await
+            .expect("request 3 did not enter request_finished")
+            .unwrap()
+            .forget();
+
+        // Third call must be rejected because cleanup_semaphore (max_in_flight + 1 = 2)
+        // is exhausted; handler.call must not run.
+        send_json(
+            &mut io,
+            call_json(4, json!({"step": 3}), Duration::from_secs(2)),
+        )
+        .await;
+        let r4 = recv_json(&mut io).await;
+        assert_eq!(r4["id"], 4);
+        assert_eq!(r4["error"]["code"], -32004);
+        assert_eq!(r4["error"]["data"]["kind"], "unavailable");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Once cleanup tasks exit, calls resume normally.
+        finish_release.add_permits(4);
+        let mut next_id = 5;
+        let recovered = retry_until_released(&mut io, &mut next_id, "recovered").await;
+        assert_eq!(recovered["result"]["after"], "recovered");
+
+        let shutdown_id = next_id;
+        send_json(
+            &mut io,
+            json!({
+                "jsonrpc": "2.0",
+                "id": shutdown_id,
+                "method": "rpc.shutdown",
+                "_meta": {"deadline_unix_ms": deadline(Duration::from_secs(2))},
+                "params": {}
+            }),
+        )
+        .await;
+        let closed = recv_json(&mut io).await;
+        assert_eq!(closed["id"], shutdown_id);
+        assert_eq!(closed["result"], json!({}));
+        server.await.unwrap().unwrap();
+    }
 }

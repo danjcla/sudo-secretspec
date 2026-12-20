@@ -1,6 +1,6 @@
 use crate::deadline::instant_from_unix_ms;
 use crate::error::{ErrorKind, RpcError};
-use crate::frame::{AsyncFrameReader, write_frame};
+use crate::frame::AsyncFrameReader;
 use crate::jsonrpc::{Envelope, Notification, Request, RequestId, Response};
 use crate::protocol::{
     CancelParams, EmptyParams, InitializeParams, InitializeResult, Limits, Product, rpc,
@@ -342,13 +342,14 @@ where
     let writer_disconnected = disconnected.clone();
     let mut writer_task = tokio::spawn(async move {
         while let Some(command) = writer_rx.recv().await {
-            // Release a normal-completion permit before response bytes reach
-            // the client so an immediate follow-up request cannot observe
-            // `unavailable` while post-write cleanup finishes.
-            drop(command.release_permit);
-            let outcome = write_frame(&mut writer, &command.payload, command.limit)
-                .await
-                .map_err(|_| ());
+            let outcome = write_frame_releasing_permit(
+                &mut writer,
+                &command.payload,
+                command.limit,
+                command.release_permit,
+            )
+            .await
+            .map_err(|_| ());
             if let Some(committed) = command.committed {
                 let _ = committed.send(outcome);
             }
@@ -372,6 +373,10 @@ where
     // Replaced with the negotiated permit count during initialization; no
     // application call can be dispatched before that happens.
     let mut semaphore = Arc::new(Semaphore::new(1));
+    // Bounds post-write `request_finished` + `inflight.remove` cleanup tasks so
+    // slow cleanup cannot grow `tasks` unboundedly while still allowing an
+    // immediate sequential follow-up request when `max_in_flight == 1`.
+    let mut cleanup_semaphore = Arc::new(Semaphore::new(2));
     let mut shutdown_request: Option<(RequestId, Instant)> = None;
     let mut drained = false;
     // A transport or protocol failure must still cancel in-flight work, join
@@ -515,6 +520,8 @@ where
                         Arc::new(Semaphore::new(limits.max_in_flight));
                     active_limit = limits.max_frame_bytes;
                     semaphore = Arc::new(Semaphore::new(limits.max_in_flight));
+                    cleanup_semaphore =
+                        Arc::new(Semaphore::new(limits.max_in_flight.saturating_add(1)));
                     advertised_capabilities = capabilities.into_iter().collect();
                     initialized = true;
                     continue;
@@ -598,6 +605,16 @@ where
                         continue;
                     }
                 };
+                let cleanup_permit = match cleanup_semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        drop(permit);
+                        let response =
+                            Response::error(Some(request.id), RpcError::unavailable(None));
+                        let _ = commit(&writer_tx, response, active_limit).await;
+                        continue;
+                    }
+                };
 
                 let cancellation = CancellationToken::new();
                 inflight
@@ -624,6 +641,7 @@ where
                         task_disconnected,
                         active_limit,
                         permit,
+                        cleanup_permit,
                     )
                     .await;
                 });
@@ -944,6 +962,33 @@ async fn handle_notification(
     }
 }
 
+/// Write a framed payload while holding `release_permit` until all bytes before
+/// the trailing delimiter have been written, so write backpressure blocks before
+/// admitting an `(N + 1)`-th pipelined request while sequential clients still
+/// see the permit released before the final frame byte arrives.
+async fn write_frame_releasing_permit<W>(
+    writer: &mut W,
+    payload: &[u8],
+    limit: usize,
+    release_permit: Option<OwnedSemaphorePermit>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let frame = Zeroizing::new(crate::frame::encode(payload, limit)?);
+    if frame.len() > 1 {
+        writer.write_all(&frame[..frame.len() - 1]).await?;
+        drop(release_permit);
+        writer.write_all(&frame[frame.len() - 1..]).await?;
+    } else {
+        drop(release_permit);
+        writer.write_all(&frame).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_call<H: ApplicationHandler>(
     request: Request,
@@ -954,6 +999,7 @@ async fn run_call<H: ApplicationHandler>(
     disconnected: CancellationToken,
     limit: usize,
     permit: OwnedSemaphorePermit,
+    cleanup_permit: OwnedSemaphorePermit,
 ) {
     let mut operation = Box::pin(handler.call(context.clone(), &request.method, request.params));
     let response = tokio::select! {
@@ -966,6 +1012,7 @@ async fn run_call<H: ApplicationHandler>(
             handler.request_finished(request.id, false).await;
             inflight.lock().await.remove(&request.id);
             drop(permit);
+            drop(cleanup_permit);
             return;
         }
         _ = context.cancellation.cancelled() => {
@@ -977,6 +1024,7 @@ async fn run_call<H: ApplicationHandler>(
             handler.request_finished(request.id, false).await;
             inflight.lock().await.remove(&request.id);
             drop(permit);
+            drop(cleanup_permit);
             return;
         }
         result = &mut operation => response_from_result(request.id, result),
@@ -995,6 +1043,7 @@ async fn run_call<H: ApplicationHandler>(
     handler.request_finished(request.id, committed).await;
     inflight.lock().await.remove(&request.id);
     drop(permit);
+    drop(cleanup_permit);
 }
 
 /// Deadline and cancellation are themselves terminal outcomes. The channel is
