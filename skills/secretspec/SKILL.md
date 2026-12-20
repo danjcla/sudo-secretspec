@@ -42,8 +42,8 @@ name a credential broker, wrapper or policy make the host managed.
 <!-- downstream:start -->
 
 `/secretspec` is the sole canonical skill name; the legacy `/sudo-secretspec`
-entry is a deprecated compatibility alias scheduled for removal in the next
-release (the `sudo-secretspec` CLI binary keeps its name).
+entry is a deprecated compatibility alias scheduled for removal after
+`0.21.1-sudo.18` (the `sudo-secretspec` CLI binary keeps its name).
 
 This distribution's broker is `sudo-secretspec`. This check reads no secrets:
 
