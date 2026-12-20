@@ -355,13 +355,38 @@ pub fn verify_read_only(
     verify_with(directory, expected_uid, VerifyMode::ReadOnly)
 }
 
+fn store_present(
+    directory: &Path,
+    db_name: &str,
+    expected_uid: Option<u32>,
+) -> Result<bool, HistoryError> {
+    audit::require_protected_dir(directory, expected_uid)?;
+    let db_path = directory.join(db_name);
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HistoryError::Denied("ledger is a symlink".into()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(HistoryError::Denied(
+                    "ledger path must be a regular file".into(),
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(HistoryError::Denied(format!(
+            "cannot inspect {db_name}: {error}"
+        ))),
+    }
+}
+
 fn verify_with(
     directory: &Path,
     expected_uid: Option<u32>,
     mode: VerifyMode,
 ) -> Result<VerifyResult, HistoryError> {
-    if !directory.join(DB_NAME).exists() {
-        audit::require_protected_dir(directory, expected_uid)?;
+    if !store_present(directory, DB_NAME, expected_uid)? {
         return Ok(VerifyResult {
             entries: 0,
             hash: ZERO_HASH.into(),
@@ -419,8 +444,7 @@ pub fn list(
     directory: &Path,
     expected_uid: Option<u32>,
 ) -> Result<Vec<EntrySummary>, HistoryError> {
-    if !directory.join(DB_NAME).exists() {
-        audit::require_protected_dir(directory, expected_uid)?;
+    if !store_present(directory, DB_NAME, expected_uid)? {
         return Ok(Vec::new());
     }
 
@@ -633,8 +657,7 @@ pub fn list_secret_revisions(
         return Err(HistoryError::Denied("invalid secret name".into()));
     }
 
-    if !directory.join(SECRET_DB_NAME).exists() {
-        audit::require_protected_dir(directory, expected_uid)?;
+    if !store_present(directory, SECRET_DB_NAME, expected_uid)? {
         return Ok(Vec::new());
     }
 
@@ -1578,6 +1601,79 @@ mod tests {
         drop(conn);
         assert!(matches!(
             list_secret_revisions(tampered.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
+    }
+
+    #[test]
+    fn dangling_and_live_symlinks_fail_closed_with_denied() {
+        // 1. Dangling symlink at broker-history.sqlite3 must NOT fail open as empty.
+        let dangling_hist = vault();
+        let hist_link = dangling_hist.path().join(DB_NAME);
+        std::os::unix::fs::symlink(
+            dangling_hist.path().join("nonexistent-target.sqlite3"),
+            &hist_link,
+        )
+        .unwrap();
+        assert!(!hist_link.exists(), "fixture must be a dangling symlink");
+        assert!(matches!(
+            verify_read_only(dangling_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+        assert!(matches!(
+            list(dangling_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        // 2. Live symlink at broker-history.sqlite3 also fails closed with Denied.
+        let live_hist = vault();
+        let target = live_hist.path().join("real.sqlite3");
+        fs::write(&target, b"").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, live_hist.path().join(DB_NAME)).unwrap();
+        assert!(matches!(
+            verify_read_only(live_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+        assert!(matches!(
+            list(live_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        // 3. Dangling and live symlinks at secrets.db fail closed with Denied.
+        let dangling_sec = vault();
+        let sec_link = dangling_sec.path().join(SECRET_DB_NAME);
+        std::os::unix::fs::symlink(
+            dangling_sec.path().join("nonexistent-secrets.db"),
+            &sec_link,
+        )
+        .unwrap();
+        assert!(!sec_link.exists(), "fixture must be a dangling symlink");
+        assert!(matches!(
+            list_secret_revisions(dangling_sec.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        let live_sec = vault();
+        let sec_target = live_sec.path().join("real-secrets.db");
+        fs::write(&sec_target, b"").unwrap();
+        fs::set_permissions(&sec_target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&sec_target, live_sec.path().join(SECRET_DB_NAME)).unwrap();
+        assert!(matches!(
+            list_secret_revisions(live_sec.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        // 4. Non-regular file (directory) at DB_NAME / SECRET_DB_NAME fails closed with Denied.
+        let dir_store = vault();
+        fs::create_dir(dir_store.path().join(DB_NAME)).unwrap();
+        fs::create_dir(dir_store.path().join(SECRET_DB_NAME)).unwrap();
+        assert!(matches!(
+            list(dir_store.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+        assert!(matches!(
+            list_secret_revisions(dir_store.path(), "API_KEY", None),
             Err(HistoryError::Denied(_))
         ));
     }

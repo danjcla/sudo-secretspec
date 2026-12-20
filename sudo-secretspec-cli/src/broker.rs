@@ -141,20 +141,8 @@ pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
             return Err(2);
         }
     };
-    if broker.machine && broker.operation != "source-get" {
-        eprintln!("broker: --machine is only supported for source-get");
-        return Err(2);
-    }
-    if broker.scope.is_some() && broker.operation != "source-export" {
-        eprintln!("broker: --scope is only supported for source-export");
-        return Err(2);
-    }
-    if broker.json && broker.operation != "history" {
-        eprintln!("broker: --json is only supported for history");
-        return Err(2);
-    }
-    if broker.limit.is_some() && broker.operation != "history" {
-        eprintln!("broker: --limit is only supported for history");
+    if let Err(message) = validate_operation_flags(&broker) {
+        eprintln!("broker: {message}");
         return Err(2);
     }
     if crate::platform::host() != crate::platform::Host::NixOs
@@ -167,6 +155,34 @@ pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
         return Err(2);
     }
     run(&broker)
+}
+
+fn validate_operation_flags(broker: &Broker) -> Result<(), &'static str> {
+    if broker.machine && broker.operation != "source-get" {
+        return Err("--machine is only supported for source-get");
+    }
+    if broker.scope.is_some() && broker.operation != "source-export" {
+        return Err("--scope is only supported for source-export");
+    }
+    if broker.json && broker.operation != "history" {
+        return Err("--json is only supported for history");
+    }
+    if broker.limit.is_some() && broker.operation != "history" {
+        return Err("--limit is only supported for history");
+    }
+    if broker.operation == "history"
+        && (!broker.reason_sha256.is_empty()
+            || broker.command_basename.is_some()
+            || broker.description.is_some()
+            || broker.optional
+            || broker.required
+            || broker.to.is_some()
+            || broker.force
+            || broker.all)
+    {
+        return Err("history accepts only --pool, --name, --json, --limit, and --client");
+    }
+    Ok(())
 }
 
 /// The release argument occupies a fixed slot after the verb and optional
@@ -316,6 +332,7 @@ pub(crate) fn require_boundary(cfg: &Config, service_uid: u32) -> Result<(), i32
     for (name, required) in [
         ("secretspec.toml", true),
         ("secrets.db", false),
+        ("broker-history.sqlite3", false),
         (".env", false),
     ] {
         let path = vault.join(name);
@@ -2692,6 +2709,7 @@ secrets = ["BETA"]
 
         let with_flags: Vec<OsString> = [
             "history", frame[0], frame[1], "--name", "API_KEY", "--json", "--limit", "3",
+            "--client", "vmtest",
         ]
         .into_iter()
         .map(Into::into)
@@ -2700,6 +2718,8 @@ secrets = ["BETA"]
         assert_eq!(parsed.name.as_deref(), Some("API_KEY"));
         assert!(parsed.json);
         assert_eq!(parsed.limit, Some(3));
+        assert_eq!(parsed.client, "vmtest");
+        assert!(validate_operation_flags(&parsed).is_ok());
 
         // Non-history operations reject --json and --limit in dispatch before reading config.
         let bad_json: Vec<OsString> = ["source-check", frame[0], frame[1], "--json"]
@@ -2712,6 +2732,74 @@ secrets = ["BETA"]
             .map(Into::into)
             .collect();
         assert_eq!(dispatch(&bad_limit), Err(2));
+
+        // history rejects every cross-operation flag with exit status 2 while
+        // keeping {--pool, --name, --json, --limit, --client}.
+        for rejected in [
+            vec!["history", frame[0], frame[1], "--to", "1"],
+            vec!["history", frame[0], frame[1], "--all"],
+            vec!["history", frame[0], frame[1], "--force"],
+            vec!["history", frame[0], frame[1], "--description", "desc"],
+            vec!["history", frame[0], frame[1], "--optional"],
+            vec!["history", frame[0], frame[1], "--required"],
+            vec!["history", frame[0], frame[1], "--command-basename", "sh"],
+            vec![
+                "history",
+                frame[0],
+                frame[1],
+                "--reason-sha256",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ],
+            vec!["history", frame[0], frame[1], "--machine"],
+            vec!["history", frame[0], frame[1], "--scope", "app"],
+        ] {
+            let raw: Vec<OsString> = rejected.iter().copied().map(Into::into).collect();
+            let parsed = parse_argv(&versioned_arguments(&raw).unwrap()).unwrap();
+            assert!(
+                validate_operation_flags(&parsed).is_err(),
+                "expected validate_operation_flags to reject {rejected:?}"
+            );
+            assert_eq!(
+                dispatch(&raw),
+                Err(2),
+                "expected dispatch to reject {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn require_boundary_checks_optional_history_ledger() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (vault, mut cfg) = execute_fixture();
+        cfg.vault_realpath = vault.path().canonicalize().unwrap();
+        std::fs::set_permissions(vault.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            vault.path().join("secretspec.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+
+        // Absent broker-history.sqlite3 is allowed.
+        assert_eq!(require_boundary(&cfg, uid), Ok(()));
+
+        // Dangling symlink at broker-history.sqlite3 must be refused.
+        let hist_path = vault.path().join("broker-history.sqlite3");
+        std::os::unix::fs::symlink(vault.path().join("absent-history.sqlite3"), &hist_path)
+            .unwrap();
+        assert_eq!(require_boundary(&cfg, uid), Err(2));
+        std::fs::remove_file(&hist_path).unwrap();
+
+        // Group-readable broker-history.sqlite3 must be refused.
+        std::fs::write(&hist_path, b"").unwrap();
+        std::fs::set_permissions(&hist_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(require_boundary(&cfg, uid), Err(2));
+
+        // Mode-0600 regular broker-history.sqlite3 is accepted.
+        std::fs::set_permissions(&hist_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(require_boundary(&cfg, uid), Ok(()));
     }
 
     #[test]
