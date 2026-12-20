@@ -790,6 +790,21 @@ impl Replica {
 
     pub fn set_policy(&mut self, policy: &StorePolicy) -> Result<VerifiedOp> {
         self.ensure_admin()?;
+        let mut seen_profiles = BTreeSet::new();
+        for rule in &policy.rules {
+            if rule.profile.is_empty() || rule.profile.chars().any(char::is_control) {
+                return Err(Error::msg(format!(
+                    "invalid policy rule profile {}: must be non-empty and contain no control characters",
+                    format_policy_entry(&rule.profile)
+                )));
+            }
+            if !seen_profiles.insert(rule.profile.as_str()) {
+                return Err(Error::msg(format!(
+                    "duplicate policy rule for profile {}",
+                    format_policy_entry(&rule.profile)
+                )));
+            }
+        }
         let previous = match self.current_policy_view()? {
             PolicyView::Rules(existing) => Some(existing),
             PolicyView::Default | PolicyView::Conflict => None,
@@ -819,7 +834,7 @@ impl Replica {
                      (named groups are not implemented in draft format 0; use enrolled member ids \
                      from `secretspec-peer members`, and run `secretspec-peer sync` if a member was \
                      approved on another device)",
-                    rule.profile
+                    format_policy_entry(&rule.profile)
                 )));
             }
         }

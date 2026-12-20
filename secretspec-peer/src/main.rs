@@ -591,6 +591,7 @@ fn cmd_members(store: &str) -> Result<(), ExitCode> {
 }
 
 fn print_policy_rule_warnings(profile: &str, issues: &secretspec_peer::policy::PolicyRuleIssues) {
+    let profile_display = secretspec_peer::policy::format_policy_entry(profile);
     if issues.has_unknown() {
         let listed = issues
             .unknown
@@ -599,7 +600,7 @@ fn print_policy_rule_warnings(profile: &str, issues: &secretspec_peer::policy::P
             .collect::<Vec<_>>()
             .join(", ");
         eprintln!(
-            "warning: policy profile '{profile}' references unknown member id(s): {listed} \
+            "warning: policy profile '{profile_display}' references unknown member id(s): {listed} \
              (named groups are not implemented in draft format 0; entries match member ids literally)"
         );
     }
@@ -611,7 +612,7 @@ fn print_policy_rule_warnings(profile: &str, issues: &secretspec_peer::policy::P
             .collect::<Vec<_>>()
             .join(", ");
         eprintln!(
-            "warning: policy profile '{profile}' references inactive (revoked) member id(s): {listed} \
+            "warning: policy profile '{profile_display}' references inactive (revoked) member id(s): {listed} \
              (inactive members receive no keys and cannot write)"
         );
     }
@@ -647,7 +648,10 @@ fn cmd_policy(
             if let Some(relay) = &relay {
                 let _ = secretspec_peer::push_from(&replica, relay);
             }
-            println!("updated policy for profile {profile}");
+            println!(
+                "updated policy for profile {}",
+                secretspec_peer::policy::format_policy_entry(profile)
+            );
             if !issues.inactive.is_empty() {
                 print_policy_rule_warnings(profile, &issues);
             }
@@ -684,11 +688,23 @@ fn cmd_policy(
                     println!("(no policy; all active members are readers/writers)");
                 }
                 for rule in &policy.rules {
+                    let readers = rule
+                        .readers
+                        .iter()
+                        .map(|e| secretspec_peer::policy::format_policy_entry(e))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let writers = rule
+                        .writers
+                        .iter()
+                        .map(|e| secretspec_peer::policy::format_policy_entry(e))
+                        .collect::<Vec<_>>()
+                        .join(",");
                     println!(
                         "profile={} readers={} writers={}",
-                        rule.profile,
-                        rule.readers.join(","),
-                        rule.writers.join(",")
+                        secretspec_peer::policy::format_policy_entry(&rule.profile),
+                        readers,
+                        writers
                     );
                     if let Ok(issues) = replica.validate_policy_rule(rule) {
                         print_policy_rule_warnings(&rule.profile, &issues);
@@ -777,7 +793,7 @@ fn cmd_status(store: &str) -> Result<(), ExitCode> {
                             .join(",");
                         println!(
                             "policy-warning  profile={}  unknown={listed} (named groups are not implemented in format 0)",
-                            rule.profile
+                            secretspec_peer::policy::format_policy_entry(&rule.profile)
                         );
                     }
                     if !issues.inactive.is_empty() {
@@ -789,7 +805,7 @@ fn cmd_status(store: &str) -> Result<(), ExitCode> {
                             .join(",");
                         println!(
                             "policy-warning  profile={}  inactive={listed}",
-                            rule.profile
+                            secretspec_peer::policy::format_policy_entry(&rule.profile)
                         );
                     }
                 }

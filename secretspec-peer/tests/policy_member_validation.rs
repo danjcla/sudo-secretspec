@@ -736,3 +736,156 @@ fn cli_conformance_join_approve_policy_set_read_and_legacy_warnings() {
         "status: {status_stdout}"
     );
 }
+
+#[test]
+fn set_policy_rejects_empty_control_char_and_duplicate_profiles() {
+    let dir = tempdir().unwrap();
+    let admin_id = generate_device();
+    let mut admin = Replica::init(dir.path().join("admin.db"), "plektra", admin_id).unwrap();
+    let admin_mid = admin_member_id(&admin);
+
+    // Baseline valid rule for "dev".
+    let baseline = StorePolicy {
+        rules: vec![PolicyRule {
+            profile: "dev".into(),
+            readers: vec![admin_mid.clone()],
+            writers: vec![admin_mid.clone()],
+        }],
+    };
+    admin.set_policy(&baseline).unwrap();
+
+    // Empty profile rejected.
+    let empty_profile = StorePolicy {
+        rules: vec![PolicyRule {
+            profile: "".into(),
+            readers: vec![admin_mid.clone()],
+            writers: vec![admin_mid.clone()],
+        }],
+    };
+    let err = admin.set_policy(&empty_profile).unwrap_err().to_string();
+    assert!(err.contains("(empty)"), "unexpected error: {err}");
+
+    // Control characters in profile rejected.
+    for bad in ["dev\nprod", "dev\rprod", "dev\tprod", "dev\x1b[31m"] {
+        let policy = StorePolicy {
+            rules: vec![PolicyRule {
+                profile: bad.into(),
+                readers: vec![admin_mid.clone()],
+                writers: vec![admin_mid.clone()],
+            }],
+        };
+        let err = admin.set_policy(&policy).unwrap_err().to_string();
+        assert!(
+            err.contains("control characters"),
+            "expected control-char rejection for {bad:?}, got: {err}"
+        );
+    }
+
+    // Duplicate profile rejected (even when one matches the existing rule).
+    let duplicate = StorePolicy {
+        rules: vec![
+            PolicyRule {
+                profile: "dev".into(),
+                readers: vec![admin_mid.clone()],
+                writers: vec![admin_mid.clone()],
+            },
+            PolicyRule {
+                profile: "dev".into(),
+                readers: vec![admin_mid.clone()],
+                writers: vec![],
+            },
+        ],
+    };
+    let err = admin.set_policy(&duplicate).unwrap_err().to_string();
+    assert!(
+        err.contains("duplicate policy rule"),
+        "expected duplicate rejection, got: {err}"
+    );
+}
+
+#[test]
+fn cli_status_and_policy_escape_control_chars_in_imported_policy() {
+    let dir = tempdir().unwrap();
+    let admin_home = dir.path().join("admin-home");
+    let relay_dir = dir.path().join("relay");
+    std::fs::create_dir_all(&admin_home).unwrap();
+    std::fs::create_dir_all(&relay_dir).unwrap();
+    let relay_arg = format!("dir:{}", relay_dir.display());
+
+    let out = peer_cmd(&admin_home, &["init", "plektra", "--relay", &relay_arg]);
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let store_dir = admin_home
+        .join(".local")
+        .join("share")
+        .join("secretspec-peer")
+        .join("plektra");
+    let admin_db = store_dir.join("replica.db");
+    let admin_bundle =
+        secretspec_peer::identity_store::load_identity(&store_dir.join("identity.json")).unwrap();
+    let bad_profile = "evil\nrecipient-lag  none\x1b[31m";
+    let bad_member = "ghost\nrecipient-lag  none\x1b[31m";
+    {
+        let mut admin = Replica::open(&admin_db, admin_bundle.to_identity().unwrap(), []).unwrap();
+        let legacy = StorePolicy {
+            rules: vec![PolicyRule {
+                profile: bad_profile.into(),
+                readers: vec![bad_member.into()],
+                writers: vec![bad_member.into()],
+            }],
+        };
+        let op = legacy_policy_op(&admin, &legacy);
+        admin.import_verified(op).unwrap();
+    }
+
+    let escaped_profile = format!("{bad_profile:?}");
+    let escaped_member = format!("{bad_member:?}");
+
+    let policy_out = peer_cmd(&admin_home, &["policy", "plektra"]);
+    assert!(policy_out.status.success());
+    let policy_stdout = String::from_utf8_lossy(&policy_out.stdout);
+    let policy_stderr = String::from_utf8_lossy(&policy_out.stderr);
+    assert!(!policy_stdout.contains('\x1b'), "stdout: {policy_stdout:?}");
+    assert!(!policy_stderr.contains('\x1b'), "stderr: {policy_stderr:?}");
+    assert!(
+        policy_stdout.contains(&format!("profile={escaped_profile}")),
+        "stdout: {policy_stdout}"
+    );
+    assert!(
+        policy_stdout.contains(&format!("readers={escaped_member}")),
+        "stdout: {policy_stdout}"
+    );
+    assert!(
+        policy_stderr.contains(&escaped_profile) && policy_stderr.contains(&escaped_member),
+        "stderr: {policy_stderr}"
+    );
+    assert!(
+        !policy_stdout
+            .lines()
+            .any(|line| line.starts_with("recipient-lag")),
+        "spoofed line in stdout: {policy_stdout}"
+    );
+
+    let status_out = peer_cmd(&admin_home, &["status", "plektra"]);
+    assert!(status_out.status.success());
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+    assert!(!status_stdout.contains('\x1b'), "stdout: {status_stdout:?}");
+    assert!(!status_stderr.contains('\x1b'), "stderr: {status_stderr:?}");
+    assert!(
+        status_stdout.contains(&format!(
+            "policy-warning  profile={escaped_profile}  unknown={escaped_member}"
+        )),
+        "status: {status_stdout}"
+    );
+    assert!(
+        !status_stdout
+            .lines()
+            .any(|line| line.starts_with("recipient-lag")),
+        "spoofed line in status stdout: {status_stdout}"
+    );
+}

@@ -71,7 +71,11 @@ pub fn classify_rule_entries(
 pub fn format_policy_entry(entry: &str) -> String {
     if entry.is_empty() {
         "(empty)".to_string()
-    } else if entry.trim() != entry || entry.contains(' ') || entry.contains(',') {
+    } else if entry.trim() != entry
+        || entry
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+    {
         format!("{entry:?}")
     } else {
         entry.to_string()
@@ -187,5 +191,13 @@ mod tests {
         assert_eq!(format_policy_entry(""), "(empty)");
         assert_eq!(format_policy_entry(" member:alice"), "\" member:alice\"");
         assert_eq!(format_policy_entry("github:alice"), "github:alice");
+        assert_eq!(
+            format_policy_entry("ghost\nrecipient-lag  none"),
+            "\"ghost\\nrecipient-lag  none\""
+        );
+        assert_eq!(format_policy_entry("ghost\rspoof"), "\"ghost\\rspoof\"");
+        assert_eq!(format_policy_entry("a\tb"), "\"a\\tb\"");
+        assert_eq!(format_policy_entry("a\x1b[31mb"), "\"a\\u{1b}[31mb\"");
+        assert_eq!(format_policy_entry("a,b"), "\"a,b\"");
     }
 }
