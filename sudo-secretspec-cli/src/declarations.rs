@@ -38,16 +38,16 @@ pub(crate) fn boundary_guard(
     vault: &Path,
     exclusive: bool,
     recovering: bool,
-) -> io::Result<Option<File>> {
+) -> io::Result<Option<FlockGuard>> {
     if platform::lifecycle_refusal_for(platform::host(), platform::BROKER_PATH, OPERATION).is_some()
     {
         return Ok(None);
     }
-    let lock = UnlockOnDrop::new(lock_directory(vault, exclusive)?);
+    let lock = lock_directory(vault, exclusive)?;
     if !recovering {
         refuse_pending()?;
     }
-    Ok(Some(lock.into_inner()))
+    Ok(Some(lock))
 }
 
 fn refuse_pending() -> io::Result<()> {
@@ -67,7 +67,7 @@ pub(crate) fn refuse_pending_in(share: &Path) -> io::Result<()> {
 /// A stable root-only lock serializes lifecycle operations even before a
 /// vault or registry exists. Never unlink it during uninstall: a new lock
 /// inode could admit another lifecycle command while this inode is held.
-pub(crate) fn installation_lock() -> io::Result<File> {
+pub(crate) fn installation_lock() -> io::Result<FlockGuard> {
     let sudoers = Path::new(platform::SUDOERS_FILE);
     let parent = sudoers
         .ancestors()
@@ -81,7 +81,7 @@ pub(crate) fn installation_lock() -> io::Result<File> {
     lock_installation_file(&parent.join(lock_name), 0)
 }
 
-pub(crate) fn lock_installation_file(path: &Path, root_uid: u32) -> io::Result<File> {
+pub(crate) fn lock_installation_file(path: &Path, root_uid: u32) -> io::Result<FlockGuard> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -103,7 +103,7 @@ pub(crate) fn lock_installation_file(path: &Path, root_uid: u32) -> io::Result<F
 }
 
 /// Called with the installation lock held before replacing live artifacts.
-pub(crate) fn lifecycle_vault_guard() -> io::Result<Option<File>> {
+pub(crate) fn lifecycle_vault_guard() -> io::Result<Option<FlockGuard>> {
     let vault = config::single_pool_vault().map_err(io::Error::other)?;
     refuse_pending()?;
     let lock = match vault.as_deref() {
@@ -112,11 +112,10 @@ pub(crate) fn lifecycle_vault_guard() -> io::Result<Option<File>> {
             result => result?,
         },
         None => None,
-    }
-    .map(UnlockOnDrop::new);
+    };
     verify_vault_route(vault.as_deref())?;
     refuse_pending()?;
-    Ok(lock.map(UnlockOnDrop::into_inner))
+    Ok(lock)
 }
 
 fn verify_vault_route(expected: Option<&Path>) -> io::Result<()> {
@@ -130,21 +129,21 @@ fn verify_vault_route(expected: Option<&Path>) -> io::Result<()> {
 /// Hold the incoming vault before an install or rollback publishes its route.
 pub(crate) fn incoming_vault_guard(
     vault: &Path,
-    outgoing: Option<&File>,
-) -> io::Result<Option<File>> {
-    let lock = second_lock(vault, outgoing)?.map(UnlockOnDrop::new);
+    outgoing: Option<&FlockGuard>,
+) -> io::Result<Option<FlockGuard>> {
+    let lock = second_lock(vault, outgoing)?;
     refuse_pending()?;
-    Ok(lock.map(UnlockOnDrop::into_inner))
+    Ok(lock)
 }
 
-fn second_lock(vault: &Path, outgoing: Option<&File>) -> io::Result<Option<File>> {
+fn second_lock(vault: &Path, outgoing: Option<&FlockGuard>) -> io::Result<Option<FlockGuard>> {
     let incoming = match fs::symlink_metadata(vault) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     if let Some(outgoing) = outgoing {
-        let outgoing = outgoing.metadata()?;
+        let outgoing = outgoing.file().metadata()?;
         if (incoming.dev(), incoming.ino()) == (outgoing.dev(), outgoing.ino()) {
             return Ok(None);
         }
@@ -152,7 +151,7 @@ fn second_lock(vault: &Path, outgoing: Option<&File>) -> io::Result<Option<File>
     lock_directory(vault, true).map(Some)
 }
 
-pub(crate) fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
+pub(crate) fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<FlockGuard> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -164,16 +163,16 @@ pub(crate) fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
     lock_file(file, exclusive)
 }
 
-fn lock_file(file: File, exclusive: bool) -> io::Result<File> {
+fn lock_file(file: File, exclusive: bool) -> io::Result<FlockGuard> {
     let mode = if exclusive {
         libc::LOCK_EX
     } else {
         libc::LOCK_SH
     };
     loop {
-        // SAFETY: valid descriptor; the returned File keeps the lock alive.
+        // SAFETY: valid descriptor; the returned FlockGuard issues LOCK_UN on drop.
         if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
-            return Ok(file);
+            return Ok(FlockGuard::new(file));
         }
         let e = io::Error::last_os_error();
         match e.kind() {
@@ -204,20 +203,22 @@ fn unlock_file(file: &File) {
     }
 }
 
-/// Releases the kernel `flock` with `LOCK_UN` before closing the descriptor.
-struct UnlockOnDrop(Option<File>);
+/// Holds an acquired `flock` descriptor and explicitly issues `LOCK_UN` before
+/// closing the descriptor on drop.
+#[derive(Debug)]
+pub(crate) struct FlockGuard(Option<File>);
 
-impl UnlockOnDrop {
+impl FlockGuard {
     fn new(file: File) -> Self {
         Self(Some(file))
     }
 
-    fn into_inner(mut self) -> File {
-        self.0.take().expect("lock file still held")
+    fn file(&self) -> &File {
+        self.0.as_ref().expect("lock file still held")
     }
 }
 
-impl Drop for UnlockOnDrop {
+impl Drop for FlockGuard {
     fn drop(&mut self) {
         if let Some(file) = self.0.take() {
             unlock_file(&file);
@@ -680,7 +681,7 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<Amendmen
     if let Some(message) = platform::lifecycle_refusal_for(host, platform::BROKER_PATH, OPERATION) {
         return Err(io::Error::other(message));
     }
-    let _installation_guard = UnlockOnDrop::new(installation_lock()?);
+    let _installation_guard = installation_lock()?;
     config::protect_shared_directory(&share_root()).map_err(io::Error::other)?;
     let client = Path::new(platform::client_path(host));
     let broker = Path::new(platform::BROKER_PATH);
@@ -690,10 +691,8 @@ pub fn run(reviewed: Option<Amendment<'_>>, reason: &str) -> io::Result<Amendmen
     let initial_vault = config::single_pool_vault()
         .map_err(io::Error::other)?
         .ok_or_else(|| denied("installed declaration boundary is unavailable"))?;
-    let _guard = UnlockOnDrop::new(
-        boundary_guard(&initial_vault, true, reviewed.is_none())?
-            .ok_or_else(|| denied("installed declaration boundary is unavailable"))?,
-    );
+    let _guard = boundary_guard(&initial_vault, true, reviewed.is_none())?
+        .ok_or_else(|| denied("installed declaration boundary is unavailable"))?;
     verify_vault_route(Some(&initial_vault))?;
     if std::env::current_exe()?.canonicalize()? != client.canonicalize()?
         || crate::version_pair::installed_version(client).as_deref()
@@ -1099,12 +1098,6 @@ secrets = ["UNCHANGED"]
         dir
     }
 
-    fn unlock_and_drop(file: File) {
-        // Mirror audit_rotate::tests::unlock_and_drop (issue #68).
-        unlock_file(&file);
-        drop(file);
-    }
-
     struct InheritedFdChild {
         pid: libc::pid_t,
         release_write_fd: libc::c_int,
@@ -1165,8 +1158,8 @@ secrets = ["UNCHANGED"]
             lock_installation_file(&path, uid).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        unlock_and_drop(first);
-        unlock_and_drop(lock_installation_file(&path, uid).unwrap());
+        drop(first);
+        drop(lock_installation_file(&path, uid).unwrap());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(lock_installation_file(&path, uid).is_err());
         fs::remove_file(&path).unwrap();
@@ -1190,9 +1183,9 @@ secrets = ["UNCHANGED"]
             lock_directory(new.path(), false).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        unlock_and_drop(incoming);
-        unlock_and_drop(lock_directory(new.path(), false).unwrap());
-        unlock_and_drop(outgoing);
+        drop(incoming);
+        drop(lock_directory(new.path(), false).unwrap());
+        drop(outgoing);
     }
 
     #[test]
@@ -1206,12 +1199,12 @@ secrets = ["UNCHANGED"]
     fn shared_consumers_and_exclusive_amendments_serialize() {
         let dir = private_test_directory();
         let read = lock_directory(dir.path(), false).unwrap();
-        unlock_and_drop(lock_directory(dir.path(), false).unwrap());
+        drop(lock_directory(dir.path(), false).unwrap());
         assert_eq!(
             lock_directory(dir.path(), true).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        unlock_and_drop(read);
+        drop(read);
         let write = lock_directory(dir.path(), true).unwrap();
         assert_eq!(
             lock_directory(dir.path(), false).unwrap_err().kind(),
@@ -1221,31 +1214,48 @@ secrets = ["UNCHANGED"]
             lock_directory(dir.path(), true).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        unlock_and_drop(write);
-        unlock_and_drop(lock_directory(dir.path(), true).unwrap());
+        drop(write);
+        drop(lock_directory(dir.path(), true).unwrap());
     }
 
     #[test]
     fn lock_unlock_clears_inherited_fd_lock_before_child_exec() {
         let dir = private_test_directory();
+        let dir2 = private_test_directory();
         let uid = fs::metadata(dir.path()).unwrap().uid();
 
+        // Plain `drop(FlockGuard)` on `lock_directory` must issue `LOCK_UN`.
         let read = lock_directory(dir.path(), false).unwrap();
         let child = InheritedFdChild::spawn();
-        unlock_and_drop(read);
-        // Without explicit LOCK_UN, the child's inherited fd would keep the
-        // shared lock alive and this exclusive acquire would fail WouldBlock.
+        drop(read);
         let write = lock_directory(dir.path(), true).expect("LOCK_UN must clear inherited fd");
-        unlock_and_drop(write);
+        drop(write);
         drop(child);
 
+        // Plain `drop(Option<FlockGuard>)` returned by `boundary_guard` and
+        // `second_lock` must also issue `LOCK_UN` (regression test for #68).
+        if let Some(guard) = boundary_guard(dir.path(), false, true).unwrap() {
+            let incoming = second_lock(dir2.path(), Some(&guard)).unwrap().unwrap();
+            let child = InheritedFdChild::spawn();
+            drop(incoming);
+            drop(guard);
+            let write1 =
+                lock_directory(dir.path(), true).expect("boundary_guard drop must issue LOCK_UN");
+            let write2 =
+                lock_directory(dir2.path(), true).expect("second_lock drop must issue LOCK_UN");
+            drop(write1);
+            drop(write2);
+            drop(child);
+        }
+
+        // Plain `drop(FlockGuard)` on `lock_installation_file` must issue `LOCK_UN`.
         let inst_path = dir.path().join("lifecycle.lock");
         let first = lock_installation_file(&inst_path, uid).unwrap();
         let child = InheritedFdChild::spawn();
-        unlock_and_drop(first);
+        drop(first);
         let second =
             lock_installation_file(&inst_path, uid).expect("LOCK_UN must clear inherited fd");
-        unlock_and_drop(second);
+        drop(second);
         drop(child);
     }
 
@@ -1287,12 +1297,12 @@ secrets = ["UNCHANGED"]
         start.wait();
         for _ in 0..150 {
             let read = lock_directory(old.path(), false).unwrap();
-            unlock_and_drop(lock_directory(old.path(), false).unwrap());
+            drop(lock_directory(old.path(), false).unwrap());
             assert_eq!(
                 lock_directory(old.path(), true).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
-            unlock_and_drop(read);
+            drop(read);
 
             let outgoing = lock_directory(old.path(), true).unwrap();
             assert_eq!(
@@ -1304,18 +1314,18 @@ secrets = ["UNCHANGED"]
                 lock_directory(new.path(), false).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
-            unlock_and_drop(incoming);
-            unlock_and_drop(lock_directory(new.path(), false).unwrap());
-            unlock_and_drop(outgoing);
-            unlock_and_drop(lock_directory(old.path(), true).unwrap());
+            drop(incoming);
+            drop(lock_directory(new.path(), false).unwrap());
+            drop(outgoing);
+            drop(lock_directory(old.path(), true).unwrap());
 
             let first = lock_installation_file(&inst_path, uid).unwrap();
             assert_eq!(
                 lock_installation_file(&inst_path, uid).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
-            unlock_and_drop(first);
-            unlock_and_drop(lock_installation_file(&inst_path, uid).unwrap());
+            drop(first);
+            drop(lock_installation_file(&inst_path, uid).unwrap());
         }
 
         stop.store(true, Ordering::Relaxed);
