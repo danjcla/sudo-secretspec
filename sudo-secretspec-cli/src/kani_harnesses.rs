@@ -3,6 +3,8 @@
 //! These proofs call the production helpers. They do not model
 //! `purge_ambient_env`, environment mutation, clap, or the privileged run path.
 //! Selector and scope inputs are bounded so each harness stays finite.
+//! Inputs stay in stack arrays. Heap `String` generation made CBMC unwind
+//! allocation and UTF-8 validation for tens of minutes on the prefix proof.
 
 use std::ffi::OsString;
 
@@ -10,22 +12,20 @@ const SELECTOR_BOUND: usize = 72;
 const KEY_BOUND: usize = 24;
 const ARG_BOUND: usize = 16;
 
-fn any_ascii<const N: usize>() -> String {
+fn any_ascii<const N: usize>(buf: &mut [u8; N]) -> &str {
     let len: usize = kani::any();
     kani::assume(len <= N);
-    let raw: [u8; N] = kani::any();
     let mut i = 0;
     while i < N {
-        kani::assume(raw[i] <= 0x7f);
+        let byte: u8 = kani::any();
+        kani::assume(byte <= 0x7f);
+        buf[i] = byte;
         i += 1;
     }
-    let mut bytes = Vec::with_capacity(len);
-    let mut j = 0;
-    while j < len {
-        bytes.push(raw[j]);
-        j += 1;
-    }
-    String::from_utf8(bytes).expect("ASCII is UTF-8")
+    // ASCII is valid UTF-8. `from_utf8` made CBMC unwind the general UTF-8
+    // validator across the whole bound; the unchecked view keeps the proof
+    // on the production helper.
+    unsafe { core::str::from_utf8_unchecked(&buf[..len]) }
 }
 
 fn selector_law(value: &str) -> bool {
@@ -50,12 +50,13 @@ fn selector_law(value: &str) -> bool {
 /// A selector is accepted only for 1..=64 bytes, an ASCII letter first, then
 /// ASCII letters, digits, `_`, or `-`. `parse_scope` returns the same decision.
 #[kani::proof]
-#[kani::unwind(74)]
+#[kani::unwind(120)]
 fn valid_manifest_selector_matches_law() {
-    let value = any_ascii::<SELECTOR_BOUND>();
-    let accepted = crate::config::valid_manifest_selector(&value);
-    assert_eq!(accepted, selector_law(&value));
-    match crate::broker::parse_scope(&value) {
+    let mut buf = [0u8; SELECTOR_BOUND];
+    let value = any_ascii::<SELECTOR_BOUND>(&mut buf);
+    let accepted = crate::config::valid_manifest_selector(value);
+    assert_eq!(accepted, selector_law(value));
+    match crate::broker::parse_scope(value) {
         Ok(parsed) => {
             assert!(accepted);
             assert_eq!(parsed, value);
@@ -105,17 +106,24 @@ fn argv_shape_law(raw: &[OsString]) -> Result<(), &'static str> {
 
 /// The broker's own argument-shape check matches the sudo policy line.
 #[kani::proof]
-#[kani::unwind(18)]
+#[kani::unwind(64)]
 fn check_argv_shape_matches_policy() {
     let argc: usize = kani::any();
     kani::assume(argc <= 4);
-    let mut raw = Vec::with_capacity(argc);
+    let mut raw = [
+        OsString::new(),
+        OsString::new(),
+        OsString::new(),
+        OsString::new(),
+    ];
     let mut i = 0;
     while i < argc {
-        raw.push(OsString::from(any_ascii::<ARG_BOUND>()));
+        let mut buf = [0u8; ARG_BOUND];
+        raw[i] = OsString::from(any_ascii::<ARG_BOUND>(&mut buf));
         i += 1;
     }
-    assert_eq!(crate::broker::check_argv_shape(&raw), argv_shape_law(&raw));
+    let raw = &raw[..argc];
+    assert_eq!(crate::broker::check_argv_shape(raw), argv_shape_law(raw));
 }
 
 /// Concrete shapes named by the policy, including the audit-verify pool form.
@@ -150,9 +158,10 @@ fn check_argv_shape_named_cases() {
 #[kani::proof]
 #[kani::unwind(26)]
 fn is_ambient_control_var_matches_prefixes() {
-    let key = any_ascii::<KEY_BOUND>();
+    let mut buf = [0u8; KEY_BOUND];
+    let key = any_ascii::<KEY_BOUND>(&mut buf);
     let expected = key.starts_with("SECRETSPEC_") || key.starts_with("XDG_");
-    assert_eq!(crate::broker::is_ambient_control_var(&key), expected);
+    assert_eq!(crate::broker::is_ambient_control_var(key), expected);
 }
 
 #[kani::proof]
