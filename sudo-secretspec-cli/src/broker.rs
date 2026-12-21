@@ -192,7 +192,7 @@ fn parse_argv(raw: &[OsString]) -> Result<Broker, String> {
 /// one after a pool selector) that is missing, positional or a single-dash
 /// option. `audit-verify` takes nothing but a pool selector: its policy line has
 /// no wildcard.
-fn check_argv_shape(raw: &[OsString]) -> Result<(), &'static str> {
+pub(crate) fn check_argv_shape(raw: &[OsString]) -> Result<(), &'static str> {
     let long =
         |arg: Option<&OsString>| arg.is_some_and(|a| a.as_encoded_bytes().starts_with(b"--"));
     let Some(operation) = raw.first() else {

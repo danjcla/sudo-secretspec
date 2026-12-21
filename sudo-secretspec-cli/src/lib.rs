@@ -13,6 +13,9 @@ pub mod rollback;
 pub mod uninstall;
 pub mod version_pair;
 
+#[cfg(kani)]
+mod kani_harnesses;
+
 pub use drift::{
     AvailableBuild, Finding, InspectOptions, Layout, Report, inspect, load_config,
     media_candidates, uid_for_user,

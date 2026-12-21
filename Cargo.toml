@@ -16,6 +16,12 @@ resolver = "2"
 version = "0.21.1-sudo.17"
 edition = "2024"
 
+# Kani 0.68 replaces std. backtrace 0.3.76 calls `unreachable!()` after
+# `#[macro_use] extern crate std` and a prelude glob, which is ambiguous
+# under that std. The vendored copy calls `::core::unreachable!()` instead.
+[patch.crates-io]
+backtrace = { path = "vendor/backtrace" }
+
 [workspace.dependencies]
 clap = { version = "4.0", features = ["derive", "env"] }
 clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
