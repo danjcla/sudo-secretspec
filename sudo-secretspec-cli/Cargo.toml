@@ -37,6 +37,11 @@ time = { workspace = true, features = ["parsing", "formatting"] }
 toml.workspace = true
 uuid.workspace = true
 
+[lints.rust]
+# Kani sets cfg(kani). Clippy runs with -D warnings, which turns an
+# undeclared cfg name into an error.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
