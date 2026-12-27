@@ -2320,7 +2320,14 @@ def linked_head_keg(*, dry_run: bool) -> str | None:
             or "{}"
         )
         linked = (info.get("formulae") or [{}])[0].get("linked_keg")
-    except (json.JSONDecodeError, OSError, AttributeError, IndexError, TypeError):
+    except (
+        json.JSONDecodeError,
+        OSError,
+        AttributeError,
+        IndexError,
+        TypeError,
+        subprocess.TimeoutExpired,
+    ):
         return None
     if isinstance(linked, str) and linked.upper().startswith("HEAD"):
         return linked

@@ -451,13 +451,15 @@ class GnuPG:
         return self
 
     def __exit__(self, *_exc) -> None:
-        subprocess.run(
-            ["gpgconf", "--homedir", str(self.home), "--kill", "all"],
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
-        shutil.rmtree(self.home, ignore_errors=True)
+        try:
+            subprocess.run(
+                ["gpgconf", "--homedir", str(self.home), "--kill", "all"],
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        finally:
+            shutil.rmtree(self.home, ignore_errors=True)
 
     def argv(self, *args: str) -> list[str]:
         return ["gpg", "--batch", "--no-tty", "--homedir", str(self.home), *args]
