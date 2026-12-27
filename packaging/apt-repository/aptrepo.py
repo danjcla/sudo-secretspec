@@ -353,8 +353,15 @@ def inspect_deb(deb: Path, version: str, arch: str) -> None:
         refuse("broker contains the test-boundary layout")
 
 
-def run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
-    result = subprocess.run(argv, check=False, capture_output=True, **kwargs)
+DEFAULT_SUBPROCESS_TIMEOUT = 300
+
+
+def run(
+    argv: list[str], *, timeout: float = DEFAULT_SUBPROCESS_TIMEOUT, **kwargs
+) -> subprocess.CompletedProcess:
+    result = subprocess.run(
+        argv, check=False, capture_output=True, timeout=timeout, **kwargs
+    )
     if result.returncode:
         stderr = result.stderr
         if isinstance(stderr, bytes):
@@ -448,6 +455,7 @@ class GnuPG:
             ["gpgconf", "--homedir", str(self.home), "--kill", "all"],
             capture_output=True,
             check=False,
+            timeout=30,
         )
         shutil.rmtree(self.home, ignore_errors=True)
 
@@ -477,7 +485,7 @@ def require_signer(status: str, fingerprints: set[str]) -> list[str]:
 def gpgv(keyring: Path, *args: str) -> tuple[int, str]:
     """Run gpgv against only ``keyring``; return its exit code and status lines."""
     argv = ["gpgv", "--keyring", str(keyring), "--status-fd", "1", *args]
-    result = subprocess.run(argv, check=False, capture_output=True)
+    result = subprocess.run(argv, check=False, capture_output=True, timeout=60)
     return result.returncode, result.stdout.decode("utf-8", errors="replace")
 
 

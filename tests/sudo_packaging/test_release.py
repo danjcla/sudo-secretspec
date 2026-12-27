@@ -4004,9 +4004,10 @@ def test_sync_tap_installs_matching_executable_command(
         commands.append(argv)
         return completed(argv)
 
-    def git_blob(argv, *, cwd):
+    def git_blob(argv, *, cwd, timeout=None):
         assert argv == ["git", "cat-file", "blob", "1" * 40]
         assert cwd == release.ROOT
+        assert timeout is not None and timeout > 0
         return tagged
 
     monkeypatch.setattr(release.subprocess, "check_output", git_blob)
