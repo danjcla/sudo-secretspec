@@ -374,20 +374,30 @@ enum ReplicationCmd {
         root_pubkey: String,
         #[arg(long)]
         enrollment_digest: String,
-        #[arg(long)]
-        enrollment: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "stdin_payload",
+            conflicts_with = "stdin_payload"
+        )]
+        enrollment: Option<PathBuf>,
         /// Map an enrolled slot UUID to a locally declared secret name: `<UUID>=<NAME>` (repeatable).
         #[arg(long = "slot", required = true)]
         slots: Vec<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stdin_payload")]
         writer_key: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stdin_payload")]
         recipient_key: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        stdin_payload: bool,
     },
     /// Writer: capture a sealed checkpoint of enrolled slots, confirm audit, and publish to a local relay directory.
     Capture {
-        #[arg(long)]
-        relay: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "stdout_envelope",
+            conflicts_with = "stdout_envelope"
+        )]
+        relay: Option<PathBuf>,
         #[arg(
             long,
             required_unless_present = "reason_sha256",
@@ -398,11 +408,17 @@ enum ReplicationCmd {
         reason_sha256: Option<String>,
         #[arg(long, hide = true)]
         client: Option<String>,
+        #[arg(long, hide = true)]
+        stdout_envelope: bool,
     },
     /// Follower: fetch sealed checkpoints from a local relay directory, audit before decrypting, apply, and confirm.
     Sync {
-        #[arg(long)]
-        relay: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "pipe_relay",
+            conflicts_with = "pipe_relay"
+        )]
+        relay: Option<PathBuf>,
         #[arg(
             long,
             required_unless_present = "reason_sha256",
@@ -413,6 +429,8 @@ enum ReplicationCmd {
         reason_sha256: Option<String>,
         #[arg(long, hide = true)]
         client: Option<String>,
+        #[arg(long, hide = true)]
+        pipe_relay: bool,
     },
     /// Reconcile an interrupted replication audit receipt on this vault (requires authenticated sudo).
     Reconcile,
@@ -1476,14 +1494,19 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                     }
                 }
             }
-            let (cfg, service_uid, _) = match runtime::resolve_installed_vault(selector) {
+            let installed = match runtime::resolve_installed_vault(selector) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("replication status denied: {e}");
                     std::process::exit(2);
                 }
             };
-            match runtime::status_vault(&cfg.vault, &cfg.profile, Some(service_uid)) {
+            match runtime::status_vault(
+                &installed.cfg.vault,
+                &installed.cfg.profile,
+                Some(installed.service_uid),
+                Some(&installed.share_root),
+            ) {
                 Ok(report) => {
                     println!("vault: {}", report.vault.display());
                     println!("configured: {}", report.configured);
@@ -1523,7 +1546,10 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             slots,
             writer_key,
             recipient_key,
+            stdin_payload,
         } => {
+            use zeroize::Zeroizing;
+
             let slot_map = match parse_slot_mappings(&slots) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1532,6 +1558,65 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                 }
             };
             if unsafe { libc::geteuid() } != 0 {
+                if stdin_payload {
+                    eprintln!("sudo-secretspec: --stdin-payload is internal to root elevation");
+                    std::process::exit(2);
+                }
+                let enrollment_path = enrollment.as_ref().expect("required by clap");
+                let enrollment_bytes = match runtime::read_bounded_input_file(
+                    enrollment_path,
+                    None,
+                    false,
+                    runtime::MAX_ENROLLMENT_BYTES,
+                    "enrollment file",
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("replication enroll failed: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                let (key_tag, key_bytes): (u8, Zeroizing<Vec<u8>>) = match (
+                    &writer_key,
+                    &recipient_key,
+                ) {
+                    (Some(p), None) => match runtime::read_bounded_input_file(
+                        p,
+                        None,
+                        true,
+                        runtime::MAX_KEY_BYTES,
+                        "writer key",
+                    ) {
+                        Ok(b) => (1u8, b),
+                        Err(e) => {
+                            eprintln!("replication enroll failed: {e}");
+                            std::process::exit(2);
+                        }
+                    },
+                    (None, Some(p)) => match runtime::read_bounded_input_file(
+                        p,
+                        None,
+                        true,
+                        runtime::MAX_KEY_BYTES,
+                        "recipient key",
+                    ) {
+                        Ok(b) => (2u8, b),
+                        Err(e) => {
+                            eprintln!("replication enroll failed: {e}");
+                            std::process::exit(2);
+                        }
+                    },
+                    (Some(_), Some(_)) => {
+                        eprintln!(
+                            "replication enroll failed: pass only one of --writer-key or --recipient-key"
+                        );
+                        std::process::exit(2);
+                    }
+                    (None, None) => (0u8, Zeroizing::new(Vec::new())),
+                };
+
+                // Pass validated enrollment and key material over stdin so root
+                // never traverses caller-supplied paths.
                 let mut cmd = authenticated_sudo();
                 cmd.arg(self_exe());
                 if let Some(pool) = selector {
@@ -1548,69 +1633,175 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                     .arg(&root_pubkey)
                     .arg("--enrollment-digest")
                     .arg(&enrollment_digest)
-                    .arg("--enrollment")
-                    .arg(&enrollment);
+                    .arg("--stdin-payload");
                 for s in &slots {
                     cmd.arg("--slot").arg(s);
                 }
-                if let Some(wk) = &writer_key {
-                    cmd.arg("--writer-key").arg(wk);
-                }
-                if let Some(rk) = &recipient_key {
-                    cmd.arg("--recipient-key").arg(rk);
-                }
-                match cmd.status() {
-                    Ok(s) if s.success() => return,
-                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                cmd.stdin(Stdio::piped());
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
                     Err(e) => {
                         eprintln!("cannot elevate replication enroll: {e}");
                         std::process::exit(2);
                     }
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    let write_res = (|| -> io::Result<()> {
+                        stdin.write_all(&(enrollment_bytes.len() as u32).to_be_bytes())?;
+                        stdin.write_all(&enrollment_bytes)?;
+                        stdin.write_all(&[key_tag])?;
+                        stdin.write_all(&(key_bytes.len() as u32).to_be_bytes())?;
+                        stdin.write_all(&key_bytes)?;
+                        stdin.flush()?;
+                        Ok(())
+                    })();
+                    drop(stdin);
+                    if let Err(e) = write_res {
+                        let _ = child.wait();
+                        eprintln!("replication enroll failed writing elevated payload: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                match child.wait() {
+                    Ok(s) if s.success() => return,
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot wait for replication enroll: {e}");
+                        std::process::exit(2);
+                    }
                 }
             }
-            let (cfg, service_uid, service_gid) = match runtime::resolve_installed_vault(selector) {
+
+            let installed = match runtime::resolve_installed_vault(selector) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("replication enroll denied: {e}");
                     std::process::exit(2);
                 }
             };
-            let enrollment_bytes = match std::fs::read(&enrollment) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!(
-                        "replication enroll failed: cannot read {}: {e}",
-                        enrollment.display()
-                    );
+
+            let (enrollment_bytes, writer_bytes, recipient_bytes): (
+                Zeroizing<Vec<u8>>,
+                Option<Zeroizing<Vec<u8>>>,
+                Option<Zeroizing<Vec<u8>>>,
+            ) = if stdin_payload {
+                let read_res = (|| -> Result<_, String> {
+                    let mut stdin = io::stdin().lock();
+                    let mut len_buf = [0u8; 4];
+                    stdin
+                        .read_exact(&mut len_buf)
+                        .map_err(|e| format!("cannot read enrollment length: {e}"))?;
+                    let env_len = u32::from_be_bytes(len_buf) as u64;
+                    if env_len == 0 || env_len > runtime::MAX_ENROLLMENT_BYTES {
+                        return Err("enrollment payload exceeds bound".into());
+                    }
+                    let mut env_buf = Zeroizing::new(vec![0u8; env_len as usize]);
+                    stdin
+                        .read_exact(&mut env_buf)
+                        .map_err(|e| format!("cannot read enrollment payload: {e}"))?;
+                    let mut tag = [0u8; 1];
+                    stdin
+                        .read_exact(&mut tag)
+                        .map_err(|e| format!("cannot read key tag: {e}"))?;
+                    stdin
+                        .read_exact(&mut len_buf)
+                        .map_err(|e| format!("cannot read key length: {e}"))?;
+                    let key_len = u32::from_be_bytes(len_buf) as u64;
+                    if key_len > runtime::MAX_KEY_BYTES {
+                        return Err("key payload exceeds bound".into());
+                    }
+                    let mut key_buf = Zeroizing::new(vec![0u8; key_len as usize]);
+                    if key_len > 0 {
+                        stdin
+                            .read_exact(&mut key_buf)
+                            .map_err(|e| format!("cannot read key payload: {e}"))?;
+                    }
+                    let (w, r) = match tag[0] {
+                        0 => (None, None),
+                        1 => (Some(key_buf), None),
+                        2 => (None, Some(key_buf)),
+                        _ => return Err("invalid key tag in stdin payload".into()),
+                    };
+                    Ok((env_buf, w, r))
+                })();
+                match read_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("replication enroll failed: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                // Direct root execution: enforce absolute clean paths and
+                // bounded O_NOFOLLOW regular-file reads with 0600 on keys.
+                let enrollment_path = enrollment.as_ref().expect("required by clap");
+                if let Err(e) =
+                    runtime::validate_absolute_clean_path(enrollment_path, "--enrollment")
+                {
+                    eprintln!("replication enroll failed: {e}");
                     std::process::exit(2);
                 }
-            };
-            let writer_bytes = match writer_key {
-                Some(ref p) => match std::fs::read(p) {
-                    Ok(b) => Some(b),
+                let env_buf = match runtime::read_bounded_input_file(
+                    enrollment_path,
+                    None,
+                    false,
+                    runtime::MAX_ENROLLMENT_BYTES,
+                    "enrollment file",
+                ) {
+                    Ok(b) => b,
                     Err(e) => {
-                        eprintln!(
-                            "replication enroll failed: cannot read {}: {e}",
-                            p.display()
-                        );
+                        eprintln!("replication enroll failed: {e}");
                         std::process::exit(2);
                     }
-                },
-                None => None,
-            };
-            let recipient_bytes = match recipient_key {
-                Some(ref p) => match std::fs::read(p) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        eprintln!(
-                            "replication enroll failed: cannot read {}: {e}",
-                            p.display()
-                        );
-                        std::process::exit(2);
+                };
+                let w_buf = match writer_key {
+                    Some(ref p) => {
+                        if let Err(e) = runtime::validate_absolute_clean_path(p, "--writer-key") {
+                            eprintln!("replication enroll failed: {e}");
+                            std::process::exit(2);
+                        }
+                        match runtime::read_bounded_input_file(
+                            p,
+                            Some(0),
+                            true,
+                            runtime::MAX_KEY_BYTES,
+                            "writer key",
+                        ) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                eprintln!("replication enroll failed: {e}");
+                                std::process::exit(2);
+                            }
+                        }
                     }
-                },
-                None => None,
+                    None => None,
+                };
+                let r_buf = match recipient_key {
+                    Some(ref p) => {
+                        if let Err(e) = runtime::validate_absolute_clean_path(p, "--recipient-key")
+                        {
+                            eprintln!("replication enroll failed: {e}");
+                            std::process::exit(2);
+                        }
+                        match runtime::read_bounded_input_file(
+                            p,
+                            Some(0),
+                            true,
+                            runtime::MAX_KEY_BYTES,
+                            "recipient key",
+                        ) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                eprintln!("replication enroll failed: {e}");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                (env_buf, w_buf, r_buf)
             };
+
             let replica_cfg = ReplicaConfig {
                 role: match role {
                     ReplicationRoleArg::Writer => ReplicaRole::Writer,
@@ -1622,14 +1813,15 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                 slots: slot_map,
             };
             match runtime::enroll_vault(
-                &cfg.vault,
-                &cfg.profile,
-                Some(service_uid),
-                Some(service_gid),
+                &installed.cfg.vault,
+                &installed.cfg.profile,
+                Some(installed.service_uid),
+                Some(installed.service_gid),
+                Some(&installed.share_root),
                 &replica_cfg,
                 &enrollment_bytes,
-                writer_bytes.as_deref(),
-                recipient_bytes.as_deref(),
+                writer_bytes.as_deref().map(Vec::as_slice),
+                recipient_bytes.as_deref().map(Vec::as_slice),
             ) {
                 Ok(report) => {
                     println!("enrolled: {}", report.vault.display());
@@ -1649,7 +1841,10 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             reason,
             reason_sha256,
             client,
+            stdout_envelope,
         } => {
+            use sudo_secretspec_cli::vault_replication::relay::Published;
+
             let reason_hash = match (reason, reason_sha256) {
                 (Some(r), None) => reason_digest_or_exit(&r),
                 (None, Some(h)) => h,
@@ -1660,27 +1855,98 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             };
             let client_label = client.unwrap_or_else(|| detect_client().to_owned());
             if unsafe { libc::geteuid() } != 0 {
+                if stdout_envelope {
+                    eprintln!("sudo-secretspec: --stdout-envelope is internal to root elevation");
+                    std::process::exit(2);
+                }
+                let relay_dir = relay.as_ref().expect("required by clap");
                 let mut cmd = authenticated_sudo();
                 cmd.arg(self_exe());
                 if let Some(pool) = selector {
                     cmd.arg("--pool").arg(pool);
                 }
-                cmd.args(["replication", "capture", "--relay"])
-                    .arg(&relay)
+                cmd.args(["replication", "capture", "--stdout-envelope"])
                     .arg("--reason-sha256")
                     .arg(&reason_hash)
                     .arg("--client")
                     .arg(&client_label);
-                match cmd.status() {
-                    Ok(s) if s.success() => return,
-                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                cmd.stdout(Stdio::piped());
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
                     Err(e) => {
                         eprintln!("cannot elevate replication capture: {e}");
                         std::process::exit(2);
                     }
+                };
+                let mut out_bytes = Vec::new();
+                if let Some(mut stdout) = child.stdout.take()
+                    && let Err(e) = stdout.read_to_end(&mut out_bytes)
+                {
+                    let _ = child.wait();
+                    eprintln!("replication capture failed reading envelope frame: {e}");
+                    std::process::exit(2);
+                }
+                match child.wait() {
+                    Ok(s) if s.success() => {}
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot wait for replication capture: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                // Parse framed confirmed ciphertext and publish to --relay as
+                // the UNPRIVILEGED operator so root never touches the relay.
+                let parsed = (|| -> Result<([u8; 32], u64, uuid::Uuid, Vec<u8>), String> {
+                    if out_bytes.len() < 32 + 8 + 16 + 4 {
+                        return Err("truncated capture envelope frame".into());
+                    }
+                    let digest: [u8; 32] = out_bytes[0..32].try_into().unwrap();
+                    let seq = u64::from_be_bytes(out_bytes[32..40].try_into().unwrap());
+                    let tx = uuid::Uuid::from_slice(&out_bytes[40..56])
+                        .map_err(|_| "invalid transaction UUID".to_owned())?;
+                    let len = u32::from_be_bytes(out_bytes[56..60].try_into().unwrap());
+                    let expected =
+                        runtime::read_wire_envelope_len(len).map_err(|e| e.to_string())?;
+                    if out_bytes.len() != 60 + expected {
+                        return Err("capture envelope frame length mismatch".into());
+                    }
+                    Ok((digest, seq, tx, out_bytes[60..].to_vec()))
+                })();
+                let (digest, seq, tx, sealed_bytes) = match parsed {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("replication capture failed: {e}");
+                        std::process::exit(2);
+                    }
+                };
+                match runtime::publish_envelope_to_relay(relay_dir, digest, seq, &sealed_bytes) {
+                    Ok(published) => {
+                        println!("sequence: {seq}");
+                        println!(
+                            "published_new: {}",
+                            usize::from(published == Published::Added)
+                        );
+                        println!(
+                            "published_existing: {}",
+                            usize::from(published == Published::AlreadyPresent)
+                        );
+                        println!("transaction: {tx}");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("replication capture relay publish failed: {e}");
+                        std::process::exit(2);
+                    }
                 }
             }
-            let (cfg, service_uid, service_gid) = match runtime::resolve_installed_vault(selector) {
+
+            if !stdout_envelope {
+                eprintln!(
+                    "sudo-secretspec: run `replication capture --relay <DIR>` as the unprivileged operator so relay I/O never executes as root"
+                );
+                std::process::exit(2);
+            }
+            let installed = match runtime::resolve_installed_vault(selector) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("replication capture denied: {e}");
@@ -1689,22 +1955,31 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             };
             let actor = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
             let family = ClientFamily::from_label(&client_label).unwrap_or(ClientFamily::Unknown);
-            match runtime::capture_and_publish(
-                &cfg.vault,
-                &cfg.profile,
-                Some(service_uid),
-                Some(service_gid),
-                &relay,
+            match runtime::capture_vault_only(
+                &installed.cfg.vault,
+                &installed.cfg.profile,
+                Some(installed.service_uid),
+                Some(installed.service_gid),
+                Some(&installed.share_root),
                 &actor,
                 family,
                 &reason_hash,
             ) {
-                Ok(report) => {
-                    println!("vault: {}", report.vault.display());
-                    println!("sequence: {}", report.sequence);
-                    println!("published_new: {}", report.published_new);
-                    println!("published_existing: {}", report.published_existing);
-                    println!("transaction: {}", report.transaction);
+                Ok(captured) => {
+                    let mut stdout = io::stdout().lock();
+                    let write_res = (|| -> io::Result<()> {
+                        stdout.write_all(&captured.enrollment_digest)?;
+                        stdout.write_all(&captured.sequence.to_be_bytes())?;
+                        stdout.write_all(captured.transaction.as_bytes())?;
+                        stdout.write_all(&(captured.sealed_bytes.len() as u32).to_be_bytes())?;
+                        stdout.write_all(&captured.sealed_bytes)?;
+                        stdout.flush()?;
+                        Ok(())
+                    })();
+                    if let Err(e) = write_res {
+                        eprintln!("replication capture failed emitting frame: {e}");
+                        std::process::exit(2);
+                    }
                 }
                 Err(e) => {
                     eprintln!("replication capture failed: {e}");
@@ -1717,6 +1992,7 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             reason,
             reason_sha256,
             client,
+            pipe_relay,
         } => {
             let reason_hash = match (reason, reason_sha256) {
                 (Some(r), None) => reason_digest_or_exit(&r),
@@ -1728,41 +2004,175 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             };
             let client_label = client.unwrap_or_else(|| detect_client().to_owned());
             if unsafe { libc::geteuid() } != 0 {
+                if pipe_relay {
+                    eprintln!("sudo-secretspec: --pipe-relay is internal to root elevation");
+                    std::process::exit(2);
+                }
+                let relay_dir = relay.as_ref().expect("required by clap");
                 let mut cmd = authenticated_sudo();
                 cmd.arg(self_exe());
                 if let Some(pool) = selector {
                     cmd.arg("--pool").arg(pool);
                 }
-                cmd.args(["replication", "sync", "--relay"])
-                    .arg(&relay)
+                cmd.args(["replication", "sync", "--pipe-relay"])
                     .arg("--reason-sha256")
                     .arg(&reason_hash)
                     .arg("--client")
                     .arg(&client_label);
-                match cmd.status() {
-                    Ok(s) if s.success() => return,
-                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
                     Err(e) => {
                         eprintln!("cannot elevate replication sync: {e}");
                         std::process::exit(2);
                     }
+                };
+                let mut child_stdout = child.stdout.take().expect("piped stdout");
+                let mut child_stdin = child.stdin.take().expect("piped stdin");
+
+                // 1. Read 40-byte cursor `[digest: 32B][start_sequence: u64 BE]`
+                //    emitted by root after releasing the vault lock.
+                let mut cursor_buf = [0u8; 40];
+                if let Err(e) = child_stdout.read_exact(&mut cursor_buf) {
+                    drop(child_stdin);
+                    match child.wait() {
+                        Ok(s) if !s.success() => std::process::exit(s.code().unwrap_or(1)),
+                        _ => {
+                            eprintln!("replication sync failed reading cursor: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                let cursor = runtime::SyncCursor {
+                    enrollment_digest: cursor_buf[0..32].try_into().unwrap(),
+                    start_sequence: u64::from_be_bytes(cursor_buf[32..40].try_into().unwrap()),
+                };
+
+                // 2. Fetch envelopes from --relay as the UNPRIVILEGED operator.
+                let envelopes = match runtime::fetch_envelopes_from_relay(relay_dir, &cursor) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(child_stdin);
+                        let _ = child.wait();
+                        eprintln!("replication sync relay fetch failed: {e}");
+                        std::process::exit(2);
+                    }
+                };
+
+                // 3. Stream fetched opaque envelopes to root child stdin.
+                let send_res = (|| -> io::Result<()> {
+                    child_stdin.write_all(&(envelopes.len() as u32).to_be_bytes())?;
+                    for env in &envelopes {
+                        child_stdin.write_all(&(env.len() as u32).to_be_bytes())?;
+                        child_stdin.write_all(env)?;
+                    }
+                    child_stdin.flush()?;
+                    Ok(())
+                })();
+                drop(child_stdin);
+                if let Err(e) = send_res {
+                    let _ = child.wait();
+                    eprintln!("replication sync failed streaming envelopes: {e}");
+                    std::process::exit(2);
+                }
+
+                // 4. Forward final report text from child stdout and exit status.
+                let mut summary = String::new();
+                let _ = child_stdout.read_to_string(&mut summary);
+                match child.wait() {
+                    Ok(s) if s.success() => {
+                        print!("{summary}");
+                        return;
+                    }
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot wait for replication sync: {e}");
+                        std::process::exit(2);
+                    }
                 }
             }
-            let (cfg, service_uid, service_gid) = match runtime::resolve_installed_vault(selector) {
+
+            if !pipe_relay {
+                eprintln!(
+                    "sudo-secretspec: run `replication sync --relay <DIR>` as the unprivileged operator so relay I/O never executes as root"
+                );
+                std::process::exit(2);
+            }
+            let installed = match runtime::resolve_installed_vault(selector) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("replication sync denied: {e}");
                     std::process::exit(2);
                 }
             };
+            let cursor = match runtime::prepare_sync_cursor(
+                &installed.cfg.vault,
+                &installed.cfg.profile,
+                Some(installed.service_uid),
+                Some(&installed.share_root),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("replication sync failed: {e}");
+                    std::process::exit(2);
+                }
+            };
+            {
+                let mut stdout = io::stdout().lock();
+                if let Err(e) = stdout
+                    .write_all(&cursor.enrollment_digest)
+                    .and_then(|()| stdout.write_all(&cursor.start_sequence.to_be_bytes()))
+                    .and_then(|()| stdout.flush())
+                {
+                    eprintln!("replication sync failed writing cursor: {e}");
+                    std::process::exit(2);
+                }
+            }
+
+            let envelopes = (|| -> Result<Vec<Vec<u8>>, String> {
+                let mut stdin = io::stdin().lock();
+                let mut count_buf = [0u8; 4];
+                stdin
+                    .read_exact(&mut count_buf)
+                    .map_err(|e| format!("cannot read envelope count: {e}"))?;
+                let count = u32::from_be_bytes(count_buf) as usize;
+                if count > runtime::MAX_SYNC_BATCH {
+                    return Err("envelope batch exceeds maximum sync limit".into());
+                }
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut len_buf = [0u8; 4];
+                    stdin
+                        .read_exact(&mut len_buf)
+                        .map_err(|e| format!("cannot read envelope length: {e}"))?;
+                    let len = runtime::read_wire_envelope_len(u32::from_be_bytes(len_buf))
+                        .map_err(|e| e.to_string())?;
+                    let mut buf = vec![0u8; len];
+                    stdin
+                        .read_exact(&mut buf)
+                        .map_err(|e| format!("cannot read envelope bytes: {e}"))?;
+                    list.push(buf);
+                }
+                Ok(list)
+            })();
+            let envelopes = match envelopes {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("replication sync failed: {e}");
+                    std::process::exit(2);
+                }
+            };
+
             let actor = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
             let family = ClientFamily::from_label(&client_label).unwrap_or(ClientFamily::Unknown);
-            match runtime::sync_from_relay(
-                &cfg.vault,
-                &cfg.profile,
-                Some(service_uid),
-                Some(service_gid),
-                &relay,
+            match runtime::apply_envelopes_to_vault(
+                &installed.cfg.vault,
+                &installed.cfg.profile,
+                Some(installed.service_uid),
+                Some(installed.service_gid),
+                Some(&installed.share_root),
+                cursor.start_sequence,
+                &envelopes,
                 &actor,
                 family,
                 &reason_hash,
@@ -1797,14 +2207,19 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                     }
                 }
             }
-            let (cfg, service_uid, _) = match runtime::resolve_installed_vault(selector) {
+            let installed = match runtime::resolve_installed_vault(selector) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("replication reconcile denied: {e}");
                     std::process::exit(2);
                 }
             };
-            match runtime::reconcile_vault(&cfg.vault, &cfg.profile, Some(service_uid)) {
+            match runtime::reconcile_vault(
+                &installed.cfg.vault,
+                &installed.cfg.profile,
+                Some(installed.service_uid),
+                Some(&installed.share_root),
+            ) {
                 Ok(report) => {
                     println!("vault: {}", report.vault.display());
                     println!("reconciled: {}", report.reconciled);
@@ -2855,10 +3270,10 @@ mod tests {
         ));
 
         let slot = uuid::Uuid::new_v4();
-        let parsed = parse_slot_mappings(&[format!("{slot}=GROUNDBOX_API_KEY")]).unwrap();
+        let parsed = parse_slot_mappings(&[format!("{slot}=SYNCED_API_KEY")]).unwrap();
         assert_eq!(
             parsed.get(&slot).map(String::as_str),
-            Some("GROUNDBOX_API_KEY")
+            Some("SYNCED_API_KEY")
         );
         assert!(parse_slot_mappings(&["not-a-slot".into()]).is_err());
         assert!(parse_slot_mappings(&[format!("{slot}= ")]).is_err());

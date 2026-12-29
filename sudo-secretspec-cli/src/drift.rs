@@ -1392,6 +1392,12 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
                     "vault contains a file outside the runtime allowlist",
                 ));
             }
+            if name == crate::vault_replication::runtime::DIR_NAME {
+                // Validated in full (including symlink/mode/owner/ACL checks)
+                // by `audit_drift_entries` below so symlinked `replication` is
+                // not reported twice.
+                continue;
+            }
             if path.is_file() || path.is_symlink() {
                 check_protected_file(
                     &path,
