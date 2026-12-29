@@ -651,7 +651,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let writer_ledger = fixture_ledger();
         let follower_ledger = fixture_ledger();
-        let (mut secrets, mut writer_db) = fixture_database(&dir.path().join("writer.db"));
+        let (secrets, mut writer_db) = fixture_database(&dir.path().join("writer.db"));
         let (_, mut follower_db) = fixture_database(&dir.path().join("follower.db"));
         let (enrollment, slot, writer, follower) = fixture_enrollment();
         let item = "fixture/default/ALPHA";
