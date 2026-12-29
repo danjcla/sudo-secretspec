@@ -22,7 +22,7 @@ version=${version#sudo-secretspec }
 root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
 bash "$root/packaging/check-production-broker.sh" "$binary"
 work=$(mktemp -d /opt/sudo-secretspec-smoke.XXXXXX)
-trap 'rm -f /run/current-system /etc/NIXOS /etc/sudoers.d/zz-smoke-rep; rm -rf "$work" "${rep_work:-}"' EXIT
+trap 'rm -f /run/current-system /etc/NIXOS /etc/sudoers.d/zz-smoke-rep; rm -rf "$work" ${rep_work:+"$rep_work"}' EXIT
 ok() { printf 'PASS: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 must_fail() {
@@ -306,8 +306,8 @@ chown opuser:opuser "$rep_work"
 chmod 0700 "$rep_work"
 relay="$rep_work/relay"
 su opuser -c "mkdir -m 0700 '$relay'"
-group_uuid=$(python3 -c 'import uuid; print(uuid.uuid4())')
-slot_uuid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+group_uuid=$(</proc/sys/kernel/random/uuid)
+slot_uuid=$(</proc/sys/kernel/random/uuid)
 root_pubkey=$(su opuser -c "sudo-secretspec replication keygen --kind root --output '$rep_work/root.key'" | awk -F': ' '$1=="root_verifying_key"{print $2}')
 writer_pubkey=$(su opuser -c "sudo-secretspec replication keygen --kind writer --output '$rep_work/writer.key'" | awk -F': ' '$1=="writer_pubkey"{print $2}')
 recipient_pub=$(su opuser -c "sudo-secretspec replication keygen --kind recipient --output '$rep_work/recipient.key'" | awk -F': ' '$1=="recipient"{print $2}')
@@ -325,8 +325,10 @@ enrollment_digest=$(su opuser -c "sudo-secretspec replication sign-enrollment \
   --output '$rep_work/enrollment.bin'" | awk -F': ' '$1=="enrollment_digest"{print $2}')
 [[ -n $enrollment_digest ]]
 # Direct-root capture and sync must refuse so root never reads/writes --relay.
-must_fail 'direct root replication capture' /usr/bin/sudo-secretspec --pool blue replication capture --relay "$relay" --reason debian-smoke-root
-must_fail 'direct root replication sync' /usr/bin/sudo-secretspec --pool green replication sync --relay "$relay" --reason debian-smoke-root
+must_fail 'direct root replication capture' /usr/bin/sudo-secretspec --pool blue replication capture --relay "$relay" --reason debian-smoke-root > "$work/rep-root-cap.txt" 2>&1
+grep -F 'as the unprivileged operator so relay I/O never executes as root' "$work/rep-root-cap.txt"
+must_fail 'direct root replication sync' /usr/bin/sudo-secretspec --pool green replication sync --relay "$relay" --reason debian-smoke-root > "$work/rep-root-sync.txt" 2>&1
+grep -F 'as the unprivileged operator so relay I/O never executes as root' "$work/rep-root-sync.txt"
 # Temporary scoped sudoers drop-in so non-interactive opuser can exercise the
 # real unprivileged -> sudo -k -> root pipe; removed immediately after this block.
 rep_sudoers=/etc/sudoers.d/zz-smoke-rep
@@ -353,8 +355,10 @@ su opuser -c "sudo-secretspec --pool green replication enroll \
   --recipient-key '$rep_work/recipient.key' \
   --slot '${slot_uuid}=SMOKE_REQUIRED'"
 # Follower refuses local mutation on enrolled slot, allows non-enrolled slot.
-must_fail 'follower set on enrolled slot' su opuser -c "printf '%s' 'bad-local' | sudo-secretspec --pool green set SMOKE_REQUIRED --reason debian-smoke-rep"
-must_fail 'follower delete on enrolled slot' su opuser -c "sudo-secretspec --pool green delete SMOKE_REQUIRED --reason debian-smoke-rep"
+must_fail 'follower set on enrolled slot' su opuser -c "printf '%s' 'bad-local' | sudo-secretspec --pool green set SMOKE_REQUIRED --reason debian-smoke-rep" > "$work/rep-follower-set.txt" 2>&1
+grep -F 'cannot locally modify enrolled replication slot' "$work/rep-follower-set.txt"
+must_fail 'follower delete on enrolled slot' su opuser -c "sudo-secretspec --pool green delete SMOKE_REQUIRED --reason debian-smoke-rep" > "$work/rep-follower-del.txt" 2>&1
+grep -F 'cannot locally modify enrolled replication slot' "$work/rep-follower-del.txt"
 printf '%s' 'green-local-2' | su opuser -c 'sudo-secretspec --pool green set SMOKE_OPTIONAL --reason debian-smoke-rep'
 /usr/bin/sudo-secretspec doctor
 # Writer sets SMOKE_REQUIRED, captures seq 1, then proves backwards gap-healing at seq 2.

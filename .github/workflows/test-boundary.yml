@@ -185,10 +185,6 @@ jobs:
         run: |
           cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib vault_replication::
           cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib audit_rotate::
-      - name: Test vault replication envelope
-        if: runner.os == 'Linux' && matrix.os == 'linux'
-        run: |
-          cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib vault_replication::
       - name: Run the lifecycle
         env:
           SUDOERS_FILE: ${{ matrix.sudoers }}
@@ -405,11 +401,13 @@ jobs:
             echo "direct root replication capture unexpectedly succeeded" >&2
             exit 1
           fi
+          grep -F 'as the unprivileged operator so relay I/O never executes as root' "$rep_work/root-capture.log"
           # shellcheck disable=SC2024
           if sudo "$client" replication sync --relay "$relay" --reason "direct root refused" > "$rep_work/root-sync.log" 2>&1; then
             echo "direct root replication sync unexpectedly succeeded" >&2
             exit 1
           fi
+          grep -F 'as the unprivileged operator so relay I/O never executes as root' "$rep_work/root-sync.log"
           "$client" replication enroll \
             --role writer \
             --group "$group_uuid" \
@@ -432,10 +430,9 @@ jobs:
           grep -Fx 'sequence: 1' "$rep_work/capture1.log"
           grep -Fx 'published_new: 1' "$rep_work/capture1.log"
           test -f "$relay/${enrollment_digest}-1.sealed"
-          if grep -a -F 'synthetic-value' "$relay/${enrollment_digest}-1.sealed"; then
-            echo "plaintext secret leaked into sealed relay envelope" >&2
-            exit 1
-          fi
+          rc=0
+          grep -a -F 'synthetic-value' "$relay/${enrollment_digest}-1.sealed" || rc=$?
+          test "$rc" -eq 1
           # Gap-healing proof: delete sequence 1 from relay, rotate value, capture sequence 2.
           rm -f "$relay/${enrollment_digest}-1.sealed"
           printf '%s' synthetic-v2 | "$client" set TEST_TOKEN --reason "e2e rotate"
@@ -444,10 +441,9 @@ jobs:
           grep -Fx 'published_new: 2' "$rep_work/capture2.log"
           test -f "$relay/${enrollment_digest}-1.sealed"
           test -f "$relay/${enrollment_digest}-2.sealed"
-          if grep -a -F 'synthetic-v2' "$relay/${enrollment_digest}-2.sealed"; then
-            echo "plaintext rotated secret leaked into sealed relay envelope" >&2
-            exit 1
-          fi
+          rc=0
+          grep -a -F 'synthetic-v2' "$relay/${enrollment_digest}-2.sealed" || rc=$?
+          test "$rc" -eq 1
           if [[ "$RUNNER_OS" == Linux ]]; then
             # Provision a second isolated follower pool under the same test prefix.
             follower_acct=ss-rep-follower
@@ -455,6 +451,10 @@ jobs:
             follower_policy=/etc/sudoers.d/ss-rep-follower
             pins="$prefix/share/sudo-secretspec/MANIFEST.sha256"
             template="$prefix/share/sudo-secretspec/secretspec.toml"
+            pins_owner=$(sudo stat -c '%u' "$pins")
+            pins_group=$(sudo stat -c '%g' "$pins")
+            template_owner=$(sudo stat -c '%u' "$template")
+            template_group=$(sudo stat -c '%g' "$template")
             sudo cp -p "$prefix/etc/sudo-secretspec.toml" "$rep_work/default-config.toml"
             sudo cp -p "$pins" "$rep_work/default-pins"
             sudo cp -p "$template" "$rep_work/default-template.toml"
@@ -532,10 +532,9 @@ jobs:
             fi
             # Value-free audit ledgers, audit-verify, status, reconcile, and audit-rotate.
             for vault_dir in "$prefix/sudo-secretspec" "$follower_vault"; do
-              if sudo grep -a -E 'synthetic-value|synthetic-v2|follower-local-2' "$vault_dir/broker-audit.sqlite3"; then
-                echo "plaintext secret leaked into $vault_dir/broker-audit.sqlite3" >&2
-                exit 1
-              fi
+              rc=0
+              sudo grep -a -E 'synthetic-value|synthetic-v2|follower-local-2' "$vault_dir/broker-audit.sqlite3" || rc=$?
+              test "$rc" -eq 1
             done
             "$client" audit-verify
             "$client" --pool replica-follower audit-verify
@@ -547,9 +546,12 @@ jobs:
             "$client" --pool replica-follower audit-verify
             # Tear down the temporary follower pool before uninstalling default.
             sudo rm -f "$follower_policy"
-            sudo cp -p "$rep_work/default-config.toml" "$prefix/etc/sudo-secretspec.toml"
-            sudo cp -p "$rep_work/default-pins" "$pins"
-            sudo cp -p "$rep_work/default-template.toml" "$template"
+            sudo install -m 0444 -o root -g root "$rep_work/default-config.toml" "$prefix/etc/sudo-secretspec.toml.new"
+            sudo mv "$prefix/etc/sudo-secretspec.toml.new" "$prefix/etc/sudo-secretspec.toml"
+            sudo install -m 0444 -o "$pins_owner" -g "$pins_group" "$rep_work/default-pins" "$pins.new"
+            sudo mv "$pins.new" "$pins"
+            sudo install -m 0444 -o "$template_owner" -g "$template_group" "$rep_work/default-template.toml" "$template.new"
+            sudo mv "$template.new" "$template"
             sudo rm -rf "$follower_vault"
             sudo userdel "$follower_acct"
             sudo visudo -c
