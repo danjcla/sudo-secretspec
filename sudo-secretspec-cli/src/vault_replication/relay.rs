@@ -127,12 +127,13 @@ impl DirectoryRelay {
     fn open_entry(&self, name: &CStr, mode: libc::c_int) -> io::Result<File> {
         // The fd anchors all path lookups to the opened directory. O_NONBLOCK
         // lets us reject a FIFO without waiting for its other end.
+        // C variadic promotion widens mode_t (u16 on macOS) to c_uint.
         let fd = unsafe {
             libc::openat(
                 self.directory.as_raw_fd(),
                 name.as_ptr(),
                 mode | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                0o600 as libc::mode_t,
+                0o600 as libc::c_uint,
             )
         };
         if fd == -1 {
