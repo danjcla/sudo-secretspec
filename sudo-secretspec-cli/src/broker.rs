@@ -1193,6 +1193,25 @@ fn execute(
 
     let name = broker.name.as_deref().unwrap_or("");
 
+    if mutates_vault(&broker.operation) && broker.operation != "source-add" {
+        let vault_uid = std::fs::symlink_metadata(&cfg.vault).ok().map(|m| m.uid());
+        if let Err(e) = crate::vault_replication::runtime::follower_blocks_local_mutation(
+            &cfg.vault,
+            &cfg.profile,
+            vault_uid,
+            broker.name.as_deref(),
+            broker.all,
+        ) {
+            eprintln!("broker: {e}");
+            let names = broker
+                .name
+                .as_deref()
+                .map(|n| vec![n.to_owned()])
+                .unwrap_or_default();
+            return (2, names);
+        }
+    }
+
     match broker.operation.as_str() {
         "source-get" if broker.machine => {
             use secretspec::NamedResolution;

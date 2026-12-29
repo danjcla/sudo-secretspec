@@ -4,7 +4,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 // Absolute paths for `sudo`, the privileged broker and the protected config.
 // They come from `platform` (per-OS defaults, compile-time overrides) and are
@@ -37,6 +37,16 @@ enum Cmd {
     Backup {
         #[command(subcommand)]
         command: BackupCmd,
+    },
+    /// Opt-in encrypted single-writer vault replication (0.21.1-sudo.18+).
+    ///
+    /// Offline keygen and enrollment signing run unprivileged. Vault enrollment,
+    /// checkpoint capture, follower sync, status, and crash-recovery reconciliation
+    /// require authenticated sudo (never granted via NOPASSWD sudoers) and keep
+    /// relay directory I/O outside the vault lock.
+    Replication {
+        #[command(subcommand)]
+        command: ReplicationCmd,
     },
     /// Declare a new secret in the runtime manifest.
     ///
@@ -306,6 +316,108 @@ enum Cmd {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ReplicationKeyKind {
+    Root,
+    Writer,
+    Recipient,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ReplicationRoleArg {
+    Writer,
+    Follower,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReplicationCmd {
+    /// Generate a private key (`0600`) for offline root, online writer, or age recipient.
+    /// Prints only the public key or recipient string.
+    Keygen {
+        #[arg(long, value_enum)]
+        kind: ReplicationKeyKind,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Sign an offline enrollment document with the root Ed25519 key and print its SHA-256 digest.
+    SignEnrollment {
+        #[arg(long)]
+        root_key: PathBuf,
+        #[arg(long)]
+        group: uuid::Uuid,
+        #[arg(long, default_value = "1")]
+        epoch: std::num::NonZeroU64,
+        /// 64-hex digest of the preceding enrollment (required when epoch > 1).
+        #[arg(long)]
+        previous: Option<String>,
+        /// 64-hex Ed25519 verifying key of the online writer.
+        #[arg(long)]
+        writer_pubkey: String,
+        /// Enrolled age X25519 recipient (`age1...`, repeatable).
+        #[arg(long = "recipient", required = true)]
+        recipients: Vec<String>,
+        /// Enrolled opaque slot UUID (repeatable).
+        #[arg(long = "slot", required = true)]
+        slots: Vec<uuid::Uuid>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Show value-free vault replication status (requires authenticated sudo).
+    Status,
+    /// Enroll this vault as a single writer or follower for a pinned group (requires authenticated sudo).
+    Enroll {
+        #[arg(long, value_enum)]
+        role: ReplicationRoleArg,
+        #[arg(long)]
+        group: uuid::Uuid,
+        #[arg(long)]
+        root_pubkey: String,
+        #[arg(long)]
+        enrollment_digest: String,
+        #[arg(long)]
+        enrollment: PathBuf,
+        /// Map an enrolled slot UUID to a locally declared secret name: `<UUID>=<NAME>` (repeatable).
+        #[arg(long = "slot", required = true)]
+        slots: Vec<String>,
+        #[arg(long)]
+        writer_key: Option<PathBuf>,
+        #[arg(long)]
+        recipient_key: Option<PathBuf>,
+    },
+    /// Writer: capture a sealed checkpoint of enrolled slots, confirm audit, and publish to a local relay directory.
+    Capture {
+        #[arg(long)]
+        relay: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "reason_sha256",
+            conflicts_with = "reason_sha256"
+        )]
+        reason: Option<String>,
+        #[arg(long, hide = true)]
+        reason_sha256: Option<String>,
+        #[arg(long, hide = true)]
+        client: Option<String>,
+    },
+    /// Follower: fetch sealed checkpoints from a local relay directory, audit before decrypting, apply, and confirm.
+    Sync {
+        #[arg(long)]
+        relay: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "reason_sha256",
+            conflicts_with = "reason_sha256"
+        )]
+        reason: Option<String>,
+        #[arg(long, hide = true)]
+        reason_sha256: Option<String>,
+        #[arg(long, hide = true)]
+        client: Option<String>,
+    },
+    /// Reconcile an interrupted replication audit receipt on this vault (requires authenticated sudo).
+    Reconcile,
+}
+
 #[derive(Debug, Subcommand)]
 enum BackupCmd {
     /// Read the root-owned health summary without opening the vault (macOS 0.21.1-sudo.6+, Linux 0.21.1-sudo.10+).
@@ -390,6 +502,7 @@ fn main() {
     }
     match cli.cmd {
         Cmd::Backup { command } => backup_command(command),
+        Cmd::Replication { command } => run_replication(selector, command),
         Cmd::Add {
             name,
             description,
@@ -1246,6 +1359,468 @@ fn audit_verify(selector: Option<&str>) {
     });
     if !status.success() {
         exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
+    }
+}
+
+fn parse_slot_mappings(
+    raw: &[String],
+) -> Result<std::collections::BTreeMap<uuid::Uuid, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in raw {
+        let Some((uuid_str, secret_name)) = entry.split_once('=') else {
+            return Err(format!(
+                "invalid --slot '{entry}': expected '<UUID>=<SECRET_NAME>'"
+            ));
+        };
+        let slot_id = uuid::Uuid::parse_str(uuid_str)
+            .map_err(|_| format!("invalid slot UUID in --slot '{entry}'"))?;
+        if secret_name.trim().is_empty() || secret_name != secret_name.trim() {
+            return Err(format!("invalid secret name in --slot '{entry}'"));
+        }
+        if map.insert(slot_id, secret_name.to_owned()).is_some() {
+            return Err(format!("duplicate slot UUID '{slot_id}'"));
+        }
+    }
+    Ok(map)
+}
+
+fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
+    use sudo_secretspec_cli::audit::ClientFamily;
+    use sudo_secretspec_cli::vault_replication::enrollment::Enrollment;
+    use sudo_secretspec_cli::vault_replication::runtime::{self, ReplicaConfig, ReplicaRole};
+
+    match command {
+        ReplicationCmd::Keygen { kind, output } => {
+            let res = match kind {
+                ReplicationKeyKind::Root | ReplicationKeyKind::Writer => {
+                    runtime::generate_ed25519_key_file(&output)
+                }
+                ReplicationKeyKind::Recipient => runtime::generate_recipient_key_file(&output),
+            };
+            match res {
+                Ok(public) => {
+                    let label = match kind {
+                        ReplicationKeyKind::Root => "root_verifying_key",
+                        ReplicationKeyKind::Writer => "writer_pubkey",
+                        ReplicationKeyKind::Recipient => "recipient",
+                    };
+                    println!("key_file: {}", output.display());
+                    println!("{label}: {public}");
+                }
+                Err(e) => {
+                    eprintln!("replication keygen failed: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        ReplicationCmd::SignEnrollment {
+            root_key,
+            group,
+            epoch,
+            previous,
+            writer_pubkey,
+            recipients,
+            slots,
+            output,
+        } => {
+            let prev = match previous {
+                Some(hex) => match runtime::decode_hex_32(&hex, "previous") {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("replication sign-enrollment failed: {e}");
+                        std::process::exit(2);
+                    }
+                },
+                None => [0u8; 32],
+            };
+            let writer = match runtime::decode_hex_32(&writer_pubkey, "writer_pubkey") {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!("replication sign-enrollment failed: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let enrollment = Enrollment {
+                group,
+                epoch,
+                previous: prev,
+                writer,
+                recipients,
+                slots,
+            };
+            match runtime::sign_enrollment_file(&root_key, &enrollment, &output) {
+                Ok(digest) => {
+                    println!("enrollment_file: {}", output.display());
+                    println!("enrollment_digest: {digest}");
+                }
+                Err(e) => {
+                    eprintln!("replication sign-enrollment failed: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        ReplicationCmd::Status => {
+            if unsafe { libc::geteuid() } != 0 {
+                let mut cmd = authenticated_sudo();
+                cmd.arg(self_exe());
+                if let Some(pool) = selector {
+                    cmd.arg("--pool").arg(pool);
+                }
+                cmd.args(["replication", "status"]);
+                match cmd.status() {
+                    Ok(s) if s.success() => return,
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot elevate replication status: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let (cfg, service_uid, _) = match runtime::resolve_installed_vault(selector) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("replication status denied: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match runtime::status_vault(&cfg.vault, &cfg.profile, Some(service_uid)) {
+                Ok(report) => {
+                    println!("vault: {}", report.vault.display());
+                    println!("configured: {}", report.configured);
+                    if let Some(role) = report.role {
+                        println!("role: {}", role.as_str());
+                    }
+                    if let Some(group) = report.group {
+                        println!("group: {group}");
+                    }
+                    if let Some(epoch) = report.epoch {
+                        println!("epoch: {epoch}");
+                    }
+                    if let Some(digest) = report.enrollment_digest {
+                        println!("enrollment_digest: {digest}");
+                    }
+                    if report.configured {
+                        println!("enrolled_slots: {}", report.enrolled_slots);
+                        println!("sequence: {}", report.sequence);
+                        match report.pending_audit {
+                            Some(tx) => println!("pending_audit: {tx}"),
+                            None => println!("pending_audit: none"),
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("replication status failed: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        ReplicationCmd::Enroll {
+            role,
+            group,
+            root_pubkey,
+            enrollment_digest,
+            enrollment,
+            slots,
+            writer_key,
+            recipient_key,
+        } => {
+            let slot_map = match parse_slot_mappings(&slots) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("sudo-secretspec: {e}");
+                    std::process::exit(2);
+                }
+            };
+            if unsafe { libc::geteuid() } != 0 {
+                let mut cmd = authenticated_sudo();
+                cmd.arg(self_exe());
+                if let Some(pool) = selector {
+                    cmd.arg("--pool").arg(pool);
+                }
+                cmd.args(["replication", "enroll", "--role"])
+                    .arg(match role {
+                        ReplicationRoleArg::Writer => "writer",
+                        ReplicationRoleArg::Follower => "follower",
+                    })
+                    .arg("--group")
+                    .arg(group.to_string())
+                    .arg("--root-pubkey")
+                    .arg(&root_pubkey)
+                    .arg("--enrollment-digest")
+                    .arg(&enrollment_digest)
+                    .arg("--enrollment")
+                    .arg(&enrollment);
+                for s in &slots {
+                    cmd.arg("--slot").arg(s);
+                }
+                if let Some(wk) = &writer_key {
+                    cmd.arg("--writer-key").arg(wk);
+                }
+                if let Some(rk) = &recipient_key {
+                    cmd.arg("--recipient-key").arg(rk);
+                }
+                match cmd.status() {
+                    Ok(s) if s.success() => return,
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot elevate replication enroll: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let (cfg, service_uid, service_gid) = match runtime::resolve_installed_vault(selector) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("replication enroll denied: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let enrollment_bytes = match std::fs::read(&enrollment) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "replication enroll failed: cannot read {}: {e}",
+                        enrollment.display()
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let writer_bytes = match writer_key {
+                Some(ref p) => match std::fs::read(p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!(
+                            "replication enroll failed: cannot read {}: {e}",
+                            p.display()
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                None => None,
+            };
+            let recipient_bytes = match recipient_key {
+                Some(ref p) => match std::fs::read(p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!(
+                            "replication enroll failed: cannot read {}: {e}",
+                            p.display()
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                None => None,
+            };
+            let replica_cfg = ReplicaConfig {
+                role: match role {
+                    ReplicationRoleArg::Writer => ReplicaRole::Writer,
+                    ReplicationRoleArg::Follower => ReplicaRole::Follower,
+                },
+                group,
+                root_verifying_key: root_pubkey,
+                enrollment_digest,
+                slots: slot_map,
+            };
+            match runtime::enroll_vault(
+                &cfg.vault,
+                &cfg.profile,
+                Some(service_uid),
+                Some(service_gid),
+                &replica_cfg,
+                &enrollment_bytes,
+                writer_bytes.as_deref(),
+                recipient_bytes.as_deref(),
+            ) {
+                Ok(report) => {
+                    println!("enrolled: {}", report.vault.display());
+                    println!("role: {}", report.role.unwrap().as_str());
+                    println!("group: {}", report.group.unwrap());
+                    println!("epoch: {}", report.epoch.unwrap());
+                    println!("enrolled_slots: {}", report.enrolled_slots);
+                }
+                Err(e) => {
+                    eprintln!("replication enroll failed: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        ReplicationCmd::Capture {
+            relay,
+            reason,
+            reason_sha256,
+            client,
+        } => {
+            let reason_hash = match (reason, reason_sha256) {
+                (Some(r), None) => reason_digest_or_exit(&r),
+                (None, Some(h)) => h,
+                _ => {
+                    eprintln!("sudo-secretspec: capture requires --reason");
+                    std::process::exit(2);
+                }
+            };
+            let client_label = client.unwrap_or_else(|| detect_client().to_owned());
+            if unsafe { libc::geteuid() } != 0 {
+                let mut cmd = authenticated_sudo();
+                cmd.arg(self_exe());
+                if let Some(pool) = selector {
+                    cmd.arg("--pool").arg(pool);
+                }
+                cmd.args(["replication", "capture", "--relay"])
+                    .arg(&relay)
+                    .arg("--reason-sha256")
+                    .arg(&reason_hash)
+                    .arg("--client")
+                    .arg(&client_label);
+                match cmd.status() {
+                    Ok(s) if s.success() => return,
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot elevate replication capture: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let (cfg, service_uid, service_gid) = match runtime::resolve_installed_vault(selector) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("replication capture denied: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let actor = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
+            let family = ClientFamily::from_label(&client_label).unwrap_or(ClientFamily::Unknown);
+            match runtime::capture_and_publish(
+                &cfg.vault,
+                &cfg.profile,
+                Some(service_uid),
+                Some(service_gid),
+                &relay,
+                &actor,
+                family,
+                &reason_hash,
+            ) {
+                Ok(report) => {
+                    println!("vault: {}", report.vault.display());
+                    println!("sequence: {}", report.sequence);
+                    println!("published_new: {}", report.published_new);
+                    println!("published_existing: {}", report.published_existing);
+                    println!("transaction: {}", report.transaction);
+                }
+                Err(e) => {
+                    eprintln!("replication capture failed: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        ReplicationCmd::Sync {
+            relay,
+            reason,
+            reason_sha256,
+            client,
+        } => {
+            let reason_hash = match (reason, reason_sha256) {
+                (Some(r), None) => reason_digest_or_exit(&r),
+                (None, Some(h)) => h,
+                _ => {
+                    eprintln!("sudo-secretspec: sync requires --reason");
+                    std::process::exit(2);
+                }
+            };
+            let client_label = client.unwrap_or_else(|| detect_client().to_owned());
+            if unsafe { libc::geteuid() } != 0 {
+                let mut cmd = authenticated_sudo();
+                cmd.arg(self_exe());
+                if let Some(pool) = selector {
+                    cmd.arg("--pool").arg(pool);
+                }
+                cmd.args(["replication", "sync", "--relay"])
+                    .arg(&relay)
+                    .arg("--reason-sha256")
+                    .arg(&reason_hash)
+                    .arg("--client")
+                    .arg(&client_label);
+                match cmd.status() {
+                    Ok(s) if s.success() => return,
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot elevate replication sync: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let (cfg, service_uid, service_gid) = match runtime::resolve_installed_vault(selector) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("replication sync denied: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let actor = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
+            let family = ClientFamily::from_label(&client_label).unwrap_or(ClientFamily::Unknown);
+            match runtime::sync_from_relay(
+                &cfg.vault,
+                &cfg.profile,
+                Some(service_uid),
+                Some(service_gid),
+                &relay,
+                &actor,
+                family,
+                &reason_hash,
+            ) {
+                Ok(report) => {
+                    println!("vault: {}", report.vault.display());
+                    println!("start_sequence: {}", report.start_sequence);
+                    println!("end_sequence: {}", report.end_sequence);
+                    println!("applied: {}", report.applied);
+                    println!("replayed: {}", report.replayed);
+                }
+                Err(e) => {
+                    eprintln!("replication sync failed: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        ReplicationCmd::Reconcile => {
+            if unsafe { libc::geteuid() } != 0 {
+                let mut cmd = authenticated_sudo();
+                cmd.arg(self_exe());
+                if let Some(pool) = selector {
+                    cmd.arg("--pool").arg(pool);
+                }
+                cmd.args(["replication", "reconcile"]);
+                match cmd.status() {
+                    Ok(s) if s.success() => return,
+                    Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!("cannot elevate replication reconcile: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            let (cfg, service_uid, _) = match runtime::resolve_installed_vault(selector) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("replication reconcile denied: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match runtime::reconcile_vault(&cfg.vault, &cfg.profile, Some(service_uid)) {
+                Ok(report) => {
+                    println!("vault: {}", report.vault.display());
+                    println!("reconciled: {}", report.reconciled);
+                    if let Some(tx) = report.transaction {
+                        println!("transaction: {tx}");
+                    }
+                    if let Some(op) = report.operation {
+                        println!("operation: {op}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("replication reconcile failed: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
     }
 }
 
@@ -2227,5 +2802,65 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn replication_subcommands_parse_and_validate_slot_mappings() {
+        let cli =
+            Cli::try_parse_from(["sudo-secretspec", "--pool", "blue", "replication", "status"])
+                .unwrap();
+        assert_eq!(cli.pool.as_deref(), Some("blue"));
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Replication {
+                command: ReplicationCmd::Status
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "sudo-secretspec",
+            "replication",
+            "keygen",
+            "--kind",
+            "recipient",
+            "--output",
+            "/tmp/recipient.key",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Replication {
+                command: ReplicationCmd::Keygen {
+                    kind: ReplicationKeyKind::Recipient,
+                    ..
+                }
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "sudo-secretspec",
+            "replication",
+            "capture",
+            "--relay",
+            "/tmp/relay",
+            "--reason",
+            "publish checkpoint",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Replication {
+                command: ReplicationCmd::Capture { .. }
+            }
+        ));
+
+        let slot = uuid::Uuid::new_v4();
+        let parsed = parse_slot_mappings(&[format!("{slot}=GROUNDBOX_API_KEY")]).unwrap();
+        assert_eq!(
+            parsed.get(&slot).map(String::as_str),
+            Some("GROUNDBOX_API_KEY")
+        );
+        assert!(parse_slot_mappings(&["not-a-slot".into()]).is_err());
+        assert!(parse_slot_mappings(&[format!("{slot}= ")]).is_err());
     }
 }
