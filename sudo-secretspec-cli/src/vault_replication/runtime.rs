@@ -234,7 +234,8 @@ fn map_lock_err(err: io::Error) -> RuntimeError {
 }
 
 /// Validate that a caller-supplied path is absolute and contains no `.` or `..`
-/// traversal components.
+/// traversal segments (including interior `.` segments that `Path::components`
+/// would otherwise normalize away).
 pub fn validate_absolute_clean_path(path: &Path, flag: &str) -> Result<(), RuntimeError> {
     if !path.is_absolute() {
         return Err(RuntimeError::Invalid(format!(
@@ -242,8 +243,13 @@ pub fn validate_absolute_clean_path(path: &Path, flag: &str) -> Result<(), Runti
         )));
     }
     if path
-        .components()
-        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        .as_os_str()
+        .as_encoded_bytes()
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
     {
         return Err(RuntimeError::Invalid(format!(
             "{flag} must not contain '.' or '..' path segments"
@@ -321,7 +327,12 @@ pub fn read_bounded_input_file(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let opened = file.metadata()?;
-    if !opened.is_file() || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+    if !opened.is_file()
+        || opened.nlink() != 1
+        || (opened.dev(), opened.ino()) != (meta.dev(), meta.ino())
+        || (require_private_mode && opened.permissions().mode() & 0o777 != 0o600)
+        || expected_uid.is_some_and(|uid| opened.uid() != uid)
+    {
         return Err(RuntimeError::Invalid(format!(
             "{label} changed during read"
         )));
@@ -1330,6 +1341,94 @@ pub fn capture_vault_only(
     })
 }
 
+/// Fail-fast unprivileged pre-check that `relay_dir` exists, is a real
+/// directory, and is not a final symlink — called BEFORE `authenticated_sudo`
+/// so a typo or unmounted relay never mutates the vault or advances sequence.
+pub fn precheck_relay_dir(relay_dir: &Path) -> Result<(), RuntimeError> {
+    let _ = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(relay_dir)?;
+    Ok(())
+}
+
+/// Unprivileged probe walking backwards from `new_sequence - 1` (at most
+/// `MAX_SYNC_BATCH - 1` steps; strictly 1 check in steady state) to find the
+/// earliest contiguous sequence missing from `relay_dir`. If a prior publish
+/// failed after committing to `replica_outbox`, this heals the gap automatically.
+pub fn first_missing_relay_sequence(
+    relay_dir: &Path,
+    enrollment_digest: [u8; 32],
+    new_sequence: u64,
+) -> Result<u64, RuntimeError> {
+    if new_sequence == 0 {
+        return Err(RuntimeError::Invalid("invalid zero sequence".into()));
+    }
+    let relay = DirectoryRelay::open(relay_dir, enrollment_digest)?;
+    let floor = new_sequence
+        .saturating_sub((MAX_SYNC_BATCH as u64).saturating_sub(1))
+        .max(1);
+    let mut from_seq = new_sequence;
+    let mut probe = new_sequence - 1;
+    while probe >= floor {
+        let nz = NonZeroU64::new(probe).expect("probe >= floor >= 1");
+        if relay.fetch(nz)?.is_some() {
+            break;
+        }
+        from_seq = probe;
+        if probe == 1 {
+            break;
+        }
+        probe -= 1;
+    }
+    Ok(from_seq)
+}
+
+/// Privileged read-only helper returning confirmed (`pending = 0`) outbox
+/// ciphertext envelopes for the bounded range `from_seq..=to_seq`.
+pub fn read_confirmed_outbox_range(
+    vault: &Path,
+    profile: &str,
+    expected_uid: Option<u32>,
+    share_root: Option<&Path>,
+    from_seq: u64,
+    to_seq: u64,
+) -> Result<Vec<(u64, Vec<u8>)>, RuntimeError> {
+    if from_seq == 0 || from_seq > to_seq {
+        return Err(RuntimeError::Invalid(
+            "invalid confirmed outbox sequence range".into(),
+        ));
+    }
+    if to_seq - from_seq >= MAX_SYNC_BATCH as u64 {
+        return Err(RuntimeError::Invalid(
+            "confirmed outbox range exceeds maximum batch limit".into(),
+        ));
+    }
+    audit::check_protected_dir(vault, expected_uid)?;
+    let _vault_guard = declarations::lock_directory(vault, false).map_err(map_lock_err)?;
+    check_no_pending_amendment(share_root)?;
+
+    let loaded = load_replica(vault, profile, expected_uid)?.ok_or(RuntimeError::NotConfigured)?;
+    if loaded.config.role != ReplicaRole::Writer {
+        return Err(RuntimeError::WrongRole {
+            expected: ReplicaRole::Writer.as_str(),
+            actual: loaded.config.role.as_str(),
+        });
+    }
+    let replica = LocalReplica::new(&loaded.enrollment, loaded.items)?;
+    let db = open_vault_sqlite_read_only(vault, expected_uid)?
+        .ok_or_else(|| RuntimeError::Invalid("secrets.db unavailable".into()))?;
+
+    let mut envelopes = Vec::with_capacity((to_seq - from_seq + 1) as usize);
+    for seq in from_seq..=to_seq {
+        let bytes = replica.outbound(&db, seq)?.ok_or_else(|| {
+            RuntimeError::Invalid(format!("confirmed outbox envelope {seq} is missing"))
+        })?;
+        envelopes.push((seq, bytes));
+    }
+    Ok(envelopes)
+}
+
 /// Unprivileged relay publication helper for a single confirmed envelope.
 pub fn publish_envelope_to_relay(
     relay_dir: &Path,
@@ -1343,9 +1442,10 @@ pub fn publish_envelope_to_relay(
     Ok(relay.publish(nz, sealed_bytes)?)
 }
 
-/// Convenience helper composing [`capture_vault_only`] and
+/// Convenience helper composing [`precheck_relay_dir`], [`capture_vault_only`],
+/// [`first_missing_relay_sequence`], [`read_confirmed_outbox_range`], and
 /// [`publish_envelope_to_relay`] (used in unprivileged tests; the CLI runs
-/// `publish_envelope_to_relay` in the unprivileged parent process).
+/// relay I/O in the unprivileged parent process).
 #[allow(clippy::too_many_arguments)]
 pub fn capture_and_publish(
     vault: &Path,
@@ -1357,6 +1457,7 @@ pub fn capture_and_publish(
     client: ClientFamily,
     reason_sha256: &str,
 ) -> Result<CaptureReport, RuntimeError> {
+    precheck_relay_dir(relay_dir)?;
     let captured = capture_vault_only(
         vault,
         profile,
@@ -1367,17 +1468,33 @@ pub fn capture_and_publish(
         client,
         reason_sha256,
     )?;
-    let published = publish_envelope_to_relay(
-        relay_dir,
-        captured.enrollment_digest,
-        captured.sequence,
-        &captured.sealed_bytes,
-    )?;
+    let from_seq =
+        first_missing_relay_sequence(relay_dir, captured.enrollment_digest, captured.sequence)?;
+    let to_publish = if from_seq == captured.sequence {
+        vec![(captured.sequence, captured.sealed_bytes)]
+    } else {
+        read_confirmed_outbox_range(
+            vault,
+            profile,
+            expected_uid,
+            None,
+            from_seq,
+            captured.sequence,
+        )?
+    };
+    let mut published_new = 0usize;
+    let mut published_existing = 0usize;
+    for (seq, bytes) in to_publish {
+        match publish_envelope_to_relay(relay_dir, captured.enrollment_digest, seq, &bytes)? {
+            Published::Added => published_new += 1,
+            Published::AlreadyPresent => published_existing += 1,
+        }
+    }
     Ok(CaptureReport {
         vault: captured.vault,
         sequence: captured.sequence,
-        published_new: usize::from(published == Published::Added),
-        published_existing: usize::from(published == Published::AlreadyPresent),
+        published_new,
+        published_existing,
         transaction: captured.transaction,
     })
 }
@@ -2118,5 +2235,153 @@ mod tests {
                 .iter()
                 .any(|(_, code, _)| *code == "METADATA_MISMATCH")
         );
+    }
+
+    #[test]
+    fn capture_heals_prior_unpublished_outbox_gap_and_prechecks_relay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keys_dir = tmp.path().join("keys");
+        let relay_dir = tmp.path().join("relay");
+        fs::create_dir(&keys_dir).unwrap();
+        fs::create_dir(&relay_dir).unwrap();
+
+        let root_key_path = keys_dir.join("root.key");
+        let writer_key_path = keys_dir.join("writer.key");
+        let follower_key_path = keys_dir.join("follower.key");
+        let enrollment_path = keys_dir.join("enrollment.bin");
+
+        let root_pub = generate_ed25519_key_file(&root_key_path).unwrap();
+        let writer_pub = generate_ed25519_key_file(&writer_key_path).unwrap();
+        let follower_recipient = generate_recipient_key_file(&follower_key_path).unwrap();
+
+        let group = Uuid::new_v4();
+        let slot = Uuid::new_v4();
+        let enrollment = Enrollment {
+            group,
+            epoch: NonZeroU64::MIN,
+            previous: [0; 32],
+            writer: decode_hex_32(&writer_pub, "writer_pub").unwrap(),
+            recipients: vec![follower_recipient],
+            slots: vec![slot],
+        };
+        let digest = sign_enrollment_file(&root_key_path, &enrollment, &enrollment_path).unwrap();
+        let enrollment_bytes = fs::read(&enrollment_path).unwrap();
+
+        let writer_vault = fixture_vault(tmp.path(), "writer-vault");
+        let follower_vault = fixture_vault(tmp.path(), "follower-vault");
+        let cfg = |role| ReplicaConfig {
+            role,
+            group,
+            root_verifying_key: root_pub.clone(),
+            enrollment_digest: digest.clone(),
+            slots: BTreeMap::from([(slot, "SYNCED_API_KEY".to_owned())]),
+        };
+        enroll_vault(
+            &writer_vault,
+            "default",
+            None,
+            None,
+            None,
+            &cfg(ReplicaRole::Writer),
+            &enrollment_bytes,
+            Some(&fs::read(&writer_key_path).unwrap()),
+            None,
+        )
+        .unwrap();
+        enroll_vault(
+            &follower_vault,
+            "default",
+            None,
+            None,
+            None,
+            &cfg(ReplicaRole::Follower),
+            &enrollment_bytes,
+            None,
+            Some(&fs::read(&follower_key_path).unwrap()),
+        )
+        .unwrap();
+
+        // Missing relay fails fast BEFORE touching vault or advancing sequence.
+        assert!(
+            capture_and_publish(
+                &writer_vault,
+                "default",
+                None,
+                None,
+                &tmp.path().join("no-such-relay"),
+                "operator",
+                ClientFamily::Unknown,
+                &reason_hash(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            status_vault(&writer_vault, "default", None, None)
+                .unwrap()
+                .sequence,
+            0
+        );
+
+        // Simulate transient publish failure after seq 1 commits to replica_outbox.
+        let mut writer_secrets =
+            secretspec::Secrets::load_from(&writer_vault.join("secretspec.toml"))
+                .unwrap()
+                .with_reason("vault replication test");
+        writer_secrets.set_provider(format!(
+            "sqlite://{}?history=true",
+            writer_vault.join("secrets.db").display()
+        ));
+        writer_secrets.set_profile("default".to_owned());
+        writer_secrets
+            .set("SYNCED_API_KEY", SecretBytes::from_slice(b"value-v1"))
+            .unwrap();
+        let cap1 = capture_vault_only(
+            &writer_vault,
+            "default",
+            None,
+            None,
+            None,
+            "operator",
+            ClientFamily::Unknown,
+            &reason_hash(),
+        )
+        .unwrap();
+        assert_eq!(cap1.sequence, 1);
+
+        // Next capture_and_publish (seq 2) heals the unpublished seq 1 gap!
+        writer_secrets
+            .set("SYNCED_API_KEY", SecretBytes::from_slice(b"value-v2"))
+            .unwrap();
+        let cap2 = capture_and_publish(
+            &writer_vault,
+            "default",
+            None,
+            None,
+            &relay_dir,
+            "operator",
+            ClientFamily::Unknown,
+            &reason_hash(),
+        )
+        .unwrap();
+        assert_eq!(cap2.sequence, 2);
+        assert_eq!(cap2.published_new, 2);
+
+        // Follower cleanly syncs both seq 1 and seq 2 with no Gap error.
+        let sync = sync_from_relay(
+            &follower_vault,
+            "default",
+            None,
+            None,
+            &relay_dir,
+            "operator",
+            ClientFamily::Unknown,
+            &reason_hash(),
+        )
+        .unwrap();
+        assert_eq!(sync.applied, 2);
+        assert_eq!(sync.end_sequence, 2);
+
+        // Also check interior `.` rejection in validate_absolute_clean_path.
+        assert!(validate_absolute_clean_path(Path::new("/tmp/./key"), "--writer-key").is_err());
     }
 }

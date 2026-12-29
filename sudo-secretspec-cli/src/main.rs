@@ -394,8 +394,8 @@ enum ReplicationCmd {
     Capture {
         #[arg(
             long,
-            required_unless_present = "stdout_envelope",
-            conflicts_with = "stdout_envelope"
+            required_unless_present = "pipe_relay",
+            conflicts_with = "pipe_relay"
         )]
         relay: Option<PathBuf>,
         #[arg(
@@ -409,7 +409,7 @@ enum ReplicationCmd {
         #[arg(long, hide = true)]
         client: Option<String>,
         #[arg(long, hide = true)]
-        stdout_envelope: bool,
+        pipe_relay: bool,
     },
     /// Follower: fetch sealed checkpoints from a local relay directory, audit before decrypting, apply, and confirm.
     Sync {
@@ -1841,7 +1841,7 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             reason,
             reason_sha256,
             client,
-            stdout_envelope,
+            pipe_relay,
         } => {
             use sudo_secretspec_cli::vault_replication::relay::Published;
 
@@ -1855,22 +1855,28 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             };
             let client_label = client.unwrap_or_else(|| detect_client().to_owned());
             if unsafe { libc::geteuid() } != 0 {
-                if stdout_envelope {
-                    eprintln!("sudo-secretspec: --stdout-envelope is internal to root elevation");
+                if pipe_relay {
+                    eprintln!("sudo-secretspec: --pipe-relay is internal to root elevation");
                     std::process::exit(2);
                 }
                 let relay_dir = relay.as_ref().expect("required by clap");
+                // Fail fast on missing/symlinked --relay BEFORE sudo elevation
+                // so a typo never mutates the vault or advances the sequence.
+                if let Err(e) = runtime::precheck_relay_dir(relay_dir) {
+                    eprintln!("replication capture relay precheck failed: {e}");
+                    std::process::exit(2);
+                }
                 let mut cmd = authenticated_sudo();
                 cmd.arg(self_exe());
                 if let Some(pool) = selector {
                     cmd.arg("--pool").arg(pool);
                 }
-                cmd.args(["replication", "capture", "--stdout-envelope"])
+                cmd.args(["replication", "capture", "--pipe-relay"])
                     .arg("--reason-sha256")
                     .arg(&reason_hash)
                     .arg("--client")
                     .arg(&client_label);
-                cmd.stdout(Stdio::piped());
+                cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
                     Err(e) => {
@@ -1878,14 +1884,89 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                         std::process::exit(2);
                     }
                 };
-                let mut out_bytes = Vec::new();
-                if let Some(mut stdout) = child.stdout.take()
-                    && let Err(e) = stdout.read_to_end(&mut out_bytes)
+                let mut child_stdout = child.stdout.take().expect("piped stdout");
+                let mut child_stdin = child.stdin.take().expect("piped stdin");
+
+                // 1. Read 56-byte header `[digest: 32B][new_seq: u64 BE][tx: 16B]`.
+                let mut hdr = [0u8; 56];
+                if let Err(e) = child_stdout.read_exact(&mut hdr) {
+                    drop(child_stdin);
+                    match child.wait() {
+                        Ok(s) if !s.success() => std::process::exit(s.code().unwrap_or(1)),
+                        _ => {
+                            eprintln!("replication capture failed reading header: {e}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                let digest: [u8; 32] = hdr[0..32].try_into().unwrap();
+                let new_seq = u64::from_be_bytes(hdr[32..40].try_into().unwrap());
+                let tx = match uuid::Uuid::from_slice(&hdr[40..56]) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        drop(child_stdin);
+                        let _ = child.wait();
+                        eprintln!("replication capture failed: invalid transaction UUID");
+                        std::process::exit(2);
+                    }
+                };
+
+                // 2. Unprivileged relay check: find earliest missing sequence
+                //    in `..=new_seq` (O(1) steady state; heals prior publish gaps).
+                let from_seq =
+                    match runtime::first_missing_relay_sequence(relay_dir, digest, new_seq) {
+                        Ok(seq) => seq,
+                        Err(e) => {
+                            drop(child_stdin);
+                            let _ = child.wait();
+                            eprintln!("replication capture relay check failed: {e}");
+                            std::process::exit(2);
+                        }
+                    };
+
+                // 3. Request `from_seq..=new_seq` from root child over stdin.
+                if let Err(e) = child_stdin
+                    .write_all(&from_seq.to_be_bytes())
+                    .and_then(|()| child_stdin.flush())
                 {
+                    drop(child_stdin);
                     let _ = child.wait();
-                    eprintln!("replication capture failed reading envelope frame: {e}");
+                    eprintln!("replication capture failed sending sequence range: {e}");
                     std::process::exit(2);
                 }
+                drop(child_stdin);
+
+                // 4. Read framed confirmed envelopes from child stdout.
+                let envelopes = (|| -> Result<Vec<(u64, Vec<u8>)>, String> {
+                    let mut count_buf = [0u8; 4];
+                    child_stdout
+                        .read_exact(&mut count_buf)
+                        .map_err(|e| format!("cannot read envelope count: {e}"))?;
+                    let count = u32::from_be_bytes(count_buf) as usize;
+                    if count == 0 || count > runtime::MAX_SYNC_BATCH {
+                        return Err("invalid capture envelope count".into());
+                    }
+                    let mut list = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let mut seq_buf = [0u8; 8];
+                        let mut len_buf = [0u8; 4];
+                        child_stdout
+                            .read_exact(&mut seq_buf)
+                            .map_err(|e| format!("cannot read envelope seq: {e}"))?;
+                        child_stdout
+                            .read_exact(&mut len_buf)
+                            .map_err(|e| format!("cannot read envelope len: {e}"))?;
+                        let seq = u64::from_be_bytes(seq_buf);
+                        let len = runtime::read_wire_envelope_len(u32::from_be_bytes(len_buf))
+                            .map_err(|e| e.to_string())?;
+                        let mut buf = vec![0u8; len];
+                        child_stdout
+                            .read_exact(&mut buf)
+                            .map_err(|e| format!("cannot read envelope bytes: {e}"))?;
+                        list.push((seq, buf));
+                    }
+                    Ok(list)
+                })();
                 match child.wait() {
                     Ok(s) if s.success() => {}
                     Ok(s) => std::process::exit(s.code().unwrap_or(1)),
@@ -1894,53 +1975,37 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                         std::process::exit(2);
                     }
                 }
-                // Parse framed confirmed ciphertext and publish to --relay as
-                // the UNPRIVILEGED operator so root never touches the relay.
-                let parsed = (|| -> Result<([u8; 32], u64, uuid::Uuid, Vec<u8>), String> {
-                    if out_bytes.len() < 32 + 8 + 16 + 4 {
-                        return Err("truncated capture envelope frame".into());
-                    }
-                    let digest: [u8; 32] = out_bytes[0..32].try_into().unwrap();
-                    let seq = u64::from_be_bytes(out_bytes[32..40].try_into().unwrap());
-                    let tx = uuid::Uuid::from_slice(&out_bytes[40..56])
-                        .map_err(|_| "invalid transaction UUID".to_owned())?;
-                    let len = u32::from_be_bytes(out_bytes[56..60].try_into().unwrap());
-                    let expected =
-                        runtime::read_wire_envelope_len(len).map_err(|e| e.to_string())?;
-                    if out_bytes.len() != 60 + expected {
-                        return Err("capture envelope frame length mismatch".into());
-                    }
-                    Ok((digest, seq, tx, out_bytes[60..].to_vec()))
-                })();
-                let (digest, seq, tx, sealed_bytes) = match parsed {
+                let envelopes = match envelopes {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("replication capture failed: {e}");
                         std::process::exit(2);
                     }
                 };
-                match runtime::publish_envelope_to_relay(relay_dir, digest, seq, &sealed_bytes) {
-                    Ok(published) => {
-                        println!("sequence: {seq}");
-                        println!(
-                            "published_new: {}",
-                            usize::from(published == Published::Added)
-                        );
-                        println!(
-                            "published_existing: {}",
-                            usize::from(published == Published::AlreadyPresent)
-                        );
-                        println!("transaction: {tx}");
-                        return;
-                    }
-                    Err(e) => {
-                        eprintln!("replication capture relay publish failed: {e}");
-                        std::process::exit(2);
+
+                // 5. Publish all returned envelopes to --relay UNPRIVILEGED.
+                let mut published_new = 0usize;
+                let mut published_existing = 0usize;
+                for (seq, bytes) in envelopes {
+                    match runtime::publish_envelope_to_relay(relay_dir, digest, seq, &bytes) {
+                        Ok(Published::Added) => published_new += 1,
+                        Ok(Published::AlreadyPresent) => published_existing += 1,
+                        Err(e) => {
+                            eprintln!(
+                                "replication capture relay publish failed at sequence {seq}: {e}"
+                            );
+                            std::process::exit(2);
+                        }
                     }
                 }
+                println!("sequence: {new_seq}");
+                println!("published_new: {published_new}");
+                println!("published_existing: {published_existing}");
+                println!("transaction: {tx}");
+                return;
             }
 
-            if !stdout_envelope {
+            if !pipe_relay {
                 eprintln!(
                     "sudo-secretspec: run `replication capture --relay <DIR>` as the unprivileged operator so relay I/O never executes as root"
                 );
@@ -1955,7 +2020,7 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
             };
             let actor = std::env::var("SUDO_USER").unwrap_or_else(|_| "root".into());
             let family = ClientFamily::from_label(&client_label).unwrap_or(ClientFamily::Unknown);
-            match runtime::capture_vault_only(
+            let captured = match runtime::capture_vault_only(
                 &installed.cfg.vault,
                 &installed.cfg.profile,
                 Some(installed.service_uid),
@@ -1965,26 +2030,62 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                 family,
                 &reason_hash,
             ) {
-                Ok(captured) => {
-                    let mut stdout = io::stdout().lock();
-                    let write_res = (|| -> io::Result<()> {
-                        stdout.write_all(&captured.enrollment_digest)?;
-                        stdout.write_all(&captured.sequence.to_be_bytes())?;
-                        stdout.write_all(captured.transaction.as_bytes())?;
-                        stdout.write_all(&(captured.sealed_bytes.len() as u32).to_be_bytes())?;
-                        stdout.write_all(&captured.sealed_bytes)?;
-                        stdout.flush()?;
-                        Ok(())
-                    })();
-                    if let Err(e) = write_res {
-                        eprintln!("replication capture failed emitting frame: {e}");
-                        std::process::exit(2);
-                    }
-                }
+                Ok(c) => c,
                 Err(e) => {
                     eprintln!("replication capture failed: {e}");
                     std::process::exit(2);
                 }
+            };
+            {
+                let mut stdout = io::stdout().lock();
+                if let Err(e) = stdout
+                    .write_all(&captured.enrollment_digest)
+                    .and_then(|()| stdout.write_all(&captured.sequence.to_be_bytes()))
+                    .and_then(|()| stdout.write_all(captured.transaction.as_bytes()))
+                    .and_then(|()| stdout.flush())
+                {
+                    eprintln!("replication capture failed emitting header: {e}");
+                    std::process::exit(2);
+                }
+            }
+            let mut from_buf = [0u8; 8];
+            if let Err(e) = io::stdin().lock().read_exact(&mut from_buf) {
+                eprintln!("replication capture failed reading requested start sequence: {e}");
+                std::process::exit(2);
+            }
+            let from_seq = u64::from_be_bytes(from_buf);
+            let to_emit = if from_seq == captured.sequence {
+                vec![(captured.sequence, captured.sealed_bytes)]
+            } else {
+                match runtime::read_confirmed_outbox_range(
+                    &installed.cfg.vault,
+                    &installed.cfg.profile,
+                    Some(installed.service_uid),
+                    Some(&installed.share_root),
+                    from_seq,
+                    captured.sequence,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("replication capture failed reading confirmed outbox: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            };
+            let mut stdout = io::stdout().lock();
+            let write_res = (|| -> io::Result<()> {
+                stdout.write_all(&(to_emit.len() as u32).to_be_bytes())?;
+                for (seq, bytes) in to_emit {
+                    stdout.write_all(&seq.to_be_bytes())?;
+                    stdout.write_all(&(bytes.len() as u32).to_be_bytes())?;
+                    stdout.write_all(&bytes)?;
+                }
+                stdout.flush()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                eprintln!("replication capture failed emitting envelopes: {e}");
+                std::process::exit(2);
             }
         }
         ReplicationCmd::Sync {
@@ -2009,6 +2110,10 @@ fn run_replication(selector: Option<&str>, command: ReplicationCmd) {
                     std::process::exit(2);
                 }
                 let relay_dir = relay.as_ref().expect("required by clap");
+                if let Err(e) = runtime::precheck_relay_dir(relay_dir) {
+                    eprintln!("replication sync relay precheck failed: {e}");
+                    std::process::exit(2);
+                }
                 let mut cmd = authenticated_sudo();
                 cmd.arg(self_exe());
                 if let Some(pool) = selector {
